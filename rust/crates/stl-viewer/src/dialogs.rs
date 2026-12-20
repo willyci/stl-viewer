@@ -105,6 +105,37 @@ pub fn error_dialog(ctx: &egui::Context, message: &str) -> bool {
     keep_open
 }
 
+/// "Delete" confirmation: Some(true) = delete, Some(false) = cancel, None = still open.
+pub fn delete_dialog(ctx: &egui::Context, what: &str) -> Option<bool> {
+    let id = Id::new("delete_dialog");
+    let mut answer = None;
+    let resp = modal(id).show(ctx, |ui| {
+        ui.set_max_width(460.0);
+        ui.spacing_mut().item_spacing = vec2(12.0, 14.0);
+        title(ui, "Delete");
+        let g = ui.painter().layout(
+            format!("Move {what} to the Recycle Bin?"),
+            fonts::regular(13.0),
+            theme::TEXT_BRIGHT,
+            420.0,
+        );
+        let (tr, _) = ui.allocate_exact_size(g.size(), Sense::hover());
+        ui.painter().galley(tr.min, g, theme::TEXT_BRIGHT);
+        match button_row(ui, id.with("buttons"), &["Delete", "Cancel"]) {
+            Some(0) => answer = Some(true),
+            Some(_) => answer = Some(false),
+            None => {}
+        }
+    });
+    if answer.is_none() && ctx.input(|i| i.key_pressed(Key::Enter)) {
+        answer = Some(true);
+    }
+    if answer.is_none() && resp.should_close() {
+        answer = Some(false);
+    }
+    answer
+}
+
 pub enum ColorDialogResult {
     Open,
     Accepted(Color32),

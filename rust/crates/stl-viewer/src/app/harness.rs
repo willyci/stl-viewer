@@ -87,16 +87,28 @@ impl StlViewerApp {
                 self.on_tree_action(TreeAction::Toggle(p));
             }
             Step::Thumb(name) => match self.grid.find(&name) {
-                Some(p) => self.on_thumbnail_clicked(p),
+                Some(p) => {
+                    self.grid.select(&p);
+                    self.on_grid_action(crate::grid::GridAction::Select(p));
+                }
                 None => println!("[script] no card named {name}"),
             },
+            Step::Open(name) => match self.grid.find(&name) {
+                Some(p) => {
+                    self.grid.select(&p);
+                    self.on_grid_action(crate::grid::GridAction::Open(p));
+                }
+                None => println!("[script] no card named {name}"),
+            },
+            Step::Back => self.back_to_grid(),
             Step::Next => self.step_file(1),
             Step::Prev => self.step_file(-1),
-            Step::Media(on) => {
-                if on != self.show_media {
-                    self.set_show_media(on);
-                }
+            Step::Filter(f) => self.set_filter(f),
+            Step::Search(q) => {
+                self.search_text = q;
+                self.search_due = Some(self.ctx.input(|i| i.time));
             }
+            Step::View(v) => self.grid.set_view(v),
             Step::Path { text, enter } => {
                 // Typing marks the edit dirty, so Enter and focus loss both navigate; the
                 // edit ends up focused only after Enter on an invalid path.
@@ -141,8 +153,8 @@ impl StlViewerApp {
                 self.grid.progress
             ),
             Step::Page => println!(
-                "[script] page={:?} loading={:?} error={:?}",
-                self.page, self.loading, self.error
+                "[script] page={:?} full_view={} current={:?} loading={:?} error={:?}",
+                self.page, self.full_view, self.current, self.loading, self.error
             ),
             Step::Frames => {
                 let log = std::mem::take(&mut self.harness.frame_log);
@@ -150,6 +162,7 @@ impl StlViewerApp {
             }
             Step::Click { .. }
             | Step::Move(_)
+            | Step::Press { .. }
             | Step::Wheel { .. }
             | Step::Drag { .. }
             | Step::Key { .. }
@@ -268,6 +281,29 @@ fn input_events(step: Step) -> Vec<Event> {
             }
         }
         Step::Move([x, y]) => ev.push(Event::PointerMoved(pos2(x, y))),
+        Step::Press {
+            pos,
+            secondary,
+            modifiers,
+        } => {
+            let pos = pos2(pos[0], pos[1]);
+            // Held modifiers are input state, set apart from the button events.
+            ev.push(Event::ModifiersChanged(modifiers));
+            ev.push(Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                ev.push(Event::PointerButton {
+                    pos,
+                    button: if secondary {
+                        egui::PointerButton::Secondary
+                    } else {
+                        egui::PointerButton::Primary
+                    },
+                    pressed,
+                    modifiers,
+                });
+            }
+            ev.push(Event::ModifiersChanged(egui::Modifiers::NONE));
+        }
         Step::Wheel { pos, lines } => {
             ev.push(Event::PointerMoved(pos2(pos[0], pos[1])));
             // egui (like winit) reports scrolling up/away from the user as positive.

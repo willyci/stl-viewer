@@ -143,12 +143,13 @@ impl Folder {
         fs::write(self.path("logo.svg"), SVG).unwrap();
         fs::write(self.path("clip.webm"), [0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0]).unwrap();
         fs::write(self.path("broken.png"), b"\x89PNG\r\n\x1a\n garbage").unwrap();
-        fs::write(self.path("notes.txt"), b"hello").unwrap();
+        fs::write(self.path("notes.zzz"), b"hello").unwrap();
     }
 
     /// The folder listing as the app produces it (media shown).
     fn files(&self) -> Vec<PathBuf> {
-        stlv_core::files::list_supported_files(self.dir.path(), true).unwrap()
+        stlv_core::files::list_supported_files(self.dir.path(), stlv_core::files::FileFilter::All)
+            .unwrap()
     }
 }
 

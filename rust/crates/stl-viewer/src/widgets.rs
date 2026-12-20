@@ -1,13 +1,12 @@
-//! Custom-painted widgets that reproduce the Qt stylesheet look (styles.py): buttons, the
-//! accent button, checkboxes, group boxes with the title on the border, the shading combo,
-//! separators and progress bars.
+//! Custom-painted widgets in a Windows style: buttons, the accent button, checkboxes, the
+//! combo box, separators and progress bars.
 
 use std::sync::Arc;
 
 use egui::text::LayoutJob;
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Galley, Id, Popup, PopupCloseBehavior, Pos2,
-    Rect, Response, Sense, Stroke, StrokeKind, TextFormat, Ui, Vec2, pos2, vec2,
+    Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 use crate::{fonts, theme};
@@ -26,11 +25,11 @@ pub struct ButtonStyle {
 }
 
 impl ButtonStyle {
-    /// `QPushButton`: bold 12 px, padding 8×16.
+    /// A Windows-style push button: regular 12 px, padding 5×12.
     pub fn normal() -> Self {
         Self {
-            font: fonts::bold(12.0),
-            padding: vec2(16.0, 8.0),
+            font: fonts::regular(12.0),
+            padding: vec2(12.0, 5.0),
             accent: false,
             fixed_width: None,
             disabled: false,
@@ -56,11 +55,6 @@ impl ButtonStyle {
 
     pub fn width(mut self, w: f32) -> Self {
         self.fixed_width = Some(w);
-        self
-    }
-
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
         self
     }
 }
@@ -182,7 +176,7 @@ pub fn button_at(ui: &mut Ui, rect: Rect, id: Id, text: &str, style: &ButtonStyl
         } else {
             theme::ACCENT_BUTTON
         };
-        (bg, Color32::TRANSPARENT, theme::WINDOW_BG)
+        (bg, Color32::TRANSPARENT, Color32::WHITE)
     } else if pressed {
         (
             theme::BUTTON_PRESSED_BG,
@@ -197,7 +191,7 @@ pub fn button_at(ui: &mut Ui, rect: Rect, id: Id, text: &str, style: &ButtonStyl
     let painter = ui.painter();
     painter.rect(
         rect,
-        CornerRadius::same(6),
+        CornerRadius::same(3),
         bg,
         Stroke::new(1.0, border),
         StrokeKind::Inside,
@@ -263,11 +257,22 @@ pub fn checkbox_at(
     let boxr = Rect::from_min_max(boxr.min.round(), boxr.max.round());
     painter.rect(
         boxr,
-        CornerRadius::same(4),
+        CornerRadius::same(3),
         fill,
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
+    if *checked {
+        let (c, s) = (boxr.center(), boxr.width() / 18.0);
+        painter.line(
+            vec![
+                c + vec2(-4.5, 0.0) * s,
+                c + vec2(-1.5, 3.0) * s,
+                c + vec2(4.5, -3.5) * s,
+            ],
+            Stroke::new(1.8, Color32::WHITE),
+        );
+    }
     let g = layout_text(ui, text, font.clone(), theme::TEXT);
     let pos = pos2(
         boxr.right() + CHECK_SPACING,
@@ -282,76 +287,12 @@ pub fn checkbox_at(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Group box
-
-/// Height of the title strip above the frame (`QGroupBox { margin-top: 15px }`).
-pub const GROUP_TITLE_H: f32 = 15.0;
-/// Content inset from the frame's outer edge: top (padding-top 15 + layout margin), sides, bottom.
-pub const GROUP_INSET_TOP: f32 = 25.0;
-pub const GROUP_INSET_SIDE: f32 = 10.0;
-pub const GROUP_INSET_BOTTOM: f32 = 10.0;
-
-/// Total vertical chrome of a group box around content of the given height.
-pub fn group_chrome_height() -> f32 {
-    GROUP_TITLE_H + GROUP_INSET_TOP + GROUP_INSET_BOTTOM
-}
-
-/// Paint a `QGroupBox` filling `rect` and return the content rect: upper-case cyan title
-/// (bold 12 px, 1 px letter spacing) in a #11131A box sitting on the frame's top edge.
-pub fn group_box(ui: &Ui, rect: Rect, title: &str) -> Rect {
-    let frame = Rect::from_min_max(pos2(rect.left(), rect.top() + GROUP_TITLE_H), rect.max);
-    let painter = ui.painter();
-    painter.rect(
-        frame,
-        CornerRadius::same(8),
-        theme::PANEL_BG,
-        Stroke::new(1.0, theme::BORDER),
-        StrokeKind::Inside,
-    );
-
-    let mut job = LayoutJob::single_section(
-        title.to_uppercase(),
-        TextFormat {
-            font_id: fonts::bold(12.0),
-            color: theme::ACCENT,
-            extra_letter_spacing: 1.0,
-            ..Default::default()
-        },
-    );
-    job.wrap.max_width = (rect.width() - 34.0).max(10.0);
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    let g = painter.layout_job(job);
-    let title_rect = Rect::from_min_size(
-        pos2(rect.left() + 12.0, rect.top()),
-        vec2(g.size().x + 12.0, GROUP_TITLE_H),
-    );
-    painter.rect_filled(title_rect, 0.0, theme::PANEL_BG);
-    let pos = pos2(
-        title_rect.left() + 7.0,
-        title_rect.center().y - g.size().y / 2.0,
-    );
-    painter.galley(pos.round(), g, theme::ACCENT);
-
-    Rect::from_min_max(
-        pos2(
-            frame.left() + GROUP_INSET_SIDE,
-            frame.top() + GROUP_INSET_TOP,
-        ),
-        pos2(
-            frame.right() - GROUP_INSET_SIDE,
-            frame.bottom() - GROUP_INSET_BOTTOM,
-        ),
-    )
-}
-
-// ---------------------------------------------------------------------------------------------
 // Combo box
 
 const COMBO_PAD_X: f32 = 12.0;
-const COMBO_PAD_Y: f32 = 7.0;
+const COMBO_PAD_Y: f32 = 5.0;
 const COMBO_ARROW_W: f32 = 20.0;
-const COMBO_ITEM_H: f32 = 26.0;
+const COMBO_ITEM_H: f32 = 24.0;
 
 pub fn combo_font() -> FontId {
     fonts::regular(12.0)
@@ -399,7 +340,7 @@ fn combo(ui: &mut Ui, rect: Rect, id: Id, selected: usize, items: &[&str]) -> Op
     let painter = ui.painter();
     painter.rect(
         rect,
-        CornerRadius::same(6),
+        CornerRadius::same(3),
         theme::BUTTON_BG,
         Stroke::new(1.0, border),
         StrokeKind::Inside,
@@ -437,7 +378,7 @@ fn combo(ui: &mut Ui, rect: Rect, id: Id, selected: usize, items: &[&str]) -> Op
                     i == selected
                 };
                 let color = if highlighted {
-                    theme::ACCENT
+                    theme::TEXT_STRONG
                 } else {
                     theme::COMBO_POPUP_TEXT
                 };
@@ -493,7 +434,7 @@ pub fn progress_bar(ui: &Ui, rect: Rect, done: usize, total: usize, label: &str)
         Align2::CENTER_CENTER,
         label,
         fonts::regular(10.0),
-        theme::TEXT_MUTED,
+        theme::TEXT,
     );
 }
 

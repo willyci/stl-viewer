@@ -21,7 +21,7 @@ const POINTS_PER_WHEEL_NOTCH: f32 = 50.0;
 
 /// What the current mouse drag does (chosen at button press, like VTK).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DragMode {
+pub(crate) enum DragMode {
     Rotate,
     Pan,
     Dolly,
@@ -349,7 +349,7 @@ impl Viewport3D {
 }
 
 /// vtkInteractorStyleTrackballCamera's button/modifier bindings.
-fn drag_mode(button: egui::PointerButton, m: egui::Modifiers) -> Option<DragMode> {
+pub(crate) fn drag_mode(button: egui::PointerButton, m: egui::Modifiers) -> Option<DragMode> {
     match button {
         egui::PointerButton::Primary => Some(match (m.shift, m.ctrl || m.command) {
             (true, true) => DragMode::Dolly,
@@ -365,7 +365,7 @@ fn drag_mode(button: egui::PointerButton, m: egui::Modifiers) -> Option<DragMode
 
 /// One mouse-move step of a drag: the pointer moved by `delta` to `pos` (points) inside
 /// `rect`. Mirrors vtkInteractorStyleTrackballCamera's Rotate/Pan/Dolly/Spin.
-fn apply_drag(
+pub(crate) fn apply_drag(
     camera: &mut Camera,
     mode: DragMode,
     delta: egui::Vec2,
@@ -400,7 +400,7 @@ fn apply_drag(
 }
 
 /// Wheel notches in `events` (forward positive); smooth scrolling counts proportionally.
-fn wheel_notches(events: &[egui::Event]) -> f32 {
+pub(crate) fn wheel_notches(events: &[egui::Event]) -> f32 {
     events
         .iter()
         .map(|e| match e {
@@ -415,12 +415,12 @@ fn wheel_notches(events: &[egui::Event]) -> f32 {
 }
 
 /// VTK wheel dolly: 1.1^(MotionFactor * 0.2) = 1.21 per notch, forward = closer.
-fn wheel_dolly_factor(notches: f32) -> f64 {
+pub(crate) fn wheel_dolly_factor(notches: f32) -> f64 {
     1.1f64.powf(MOTION_FACTOR * 0.2 * f64::from(notches))
 }
 
 /// The gradient's bottom color, for frames without a rendered image.
-fn background_color() -> egui::Color32 {
+pub(crate) fn background_color() -> egui::Color32 {
     let [r, g, b] = stlv_core::palette::VIEWPORT_BG_BOTTOM.map(|c| (c * 255.0).round() as u8);
     egui::Color32::from_rgb(r, g, b)
 }

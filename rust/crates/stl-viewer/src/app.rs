@@ -1,4 +1,7 @@
-//! The main window (app.py `MainWindow`): layout, flows and background-job plumbing.
+//! The main window, laid out like an image browser (FastStone Image Viewer): a toolbar with
+//! the folder path, file-type filter, sort order and icon size; the folder tree above a live
+//! preview on the left; the thumbnail grid on the right, which a double-click swaps for the
+//! full viewer; a segmented status bar.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -9,57 +12,69 @@ use egui::{
     Color32, Event, Id, Margin, Rect, Sense, Stroke, TextEdit, Ui, UiBuilder, Vec2,
     ViewportCommand, pos2, vec2,
 };
-use stlv_core::FileKind;
 use stlv_core::format::format_file_size;
+use stlv_core::{FileFilter, FileKind};
 use stlv_media::{ImageViewer, VideoPlayer};
 use stlv_render::{ShadingMode, ThumbnailRenderer, ViewPreset, Viewport3D};
 use stlv_thumbs::{ThumbEvent, ThumbnailCache, ThumbnailService};
 
 use crate::cli::Args;
 use crate::dialogs::{self, ColorDialogResult};
-use crate::grid::{SortOrder, ThumbGrid};
+use crate::grid::{GridAction, GridView, SortOrder, ThumbGrid};
 use crate::loader::{LoadOutcome, ModelLoader};
-use crate::metadata::Metadata;
+use crate::metadata::{Field, Metadata};
 use crate::script;
 use crate::settings::{Persist, Settings};
 use crate::tree::{FileTree, TreeAction};
 use crate::widgets::{self, ButtonStyle};
-use crate::{emoji, fonts, icons, overlay, text, theme};
+use crate::{fonts, overlay, text, theme};
 
 mod harness;
 
 use harness::HarnessState;
 
-const STATUS_H: f32 = 21.0;
-const DECK_H: f32 = 64.0;
-const SPLITTER_W: f32 = 4.0;
-/// `central_splitter.setSizes([320, 960])`.
+const STATUS_H: f32 = 24.0;
+const TOOLBAR_H: f32 = 40.0;
+const DECK_H: f32 = 48.0;
+const SPLITTER_W: f32 = 5.0;
+/// Sidebar and right panel widths at first start.
 const DEFAULT_SPLIT: [f32; 2] = [320.0, 960.0];
-/// The sidebar's minimum width without long metadata values (Qt's `minimumSizeHint`).
-const MIN_SIDEBAR_W: f32 = 195.0;
-const MIN_WINDOW_H: f32 = 420.0;
-const SIDEBAR_MARGIN: f32 = 15.0;
-const HEADER_H: f32 = 27.0;
-/// The ⚡ label's width (Segoe UI Emoji advance at 20 px) and the header row spacing.
-const HEADER_BOLT_W: f32 = 28.0;
-const DECK_MARGIN: f32 = 20.0;
-const DECK_SPACING: f32 = 20.0;
-/// Gap between a deck label and its dropdown.
-const LABEL_GAP: f32 = 8.0;
+/// Share of the sidebar's height the folder tree gets at first start.
+const DEFAULT_TREE_SHARE: f32 = 0.45;
+/// The sidebar's minimum width without long metadata values.
+const MIN_SIDEBAR_W: f32 = 200.0;
+const MIN_TREE_H: f32 = 80.0;
+const MIN_PREVIEW_H: f32 = 120.0;
+const MIN_WINDOW_H: f32 = 480.0;
+/// Title strip above the preview / details pane ("Preview" in FastStone).
+const PANE_TITLE_H: f32 = 22.0;
+/// The one-line file summary under the preview.
+const INFO_H: f32 = 22.0;
+const PAD: f32 = 8.0;
+const DECK_SPACING: f32 = 12.0;
+/// Gap between a toolbar label and its dropdown.
+const LABEL_GAP: f32 = 6.0;
 const PATH_EDIT_ID: &str = "path_edit";
-const SECTION_SPACING: f32 = 15.0;
-const ROW_SPACING: f32 = 6.0;
+const SEARCH_EDIT_ID: &str = "search_edit";
+/// Pause after typing before the search starts (seconds).
+const SEARCH_DELAY: f64 = 0.35;
+/// Search box width, and the least it shrinks to in a narrow window.
+const SEARCH_W: f32 = 230.0;
+const SEARCH_MIN_W: f32 = 130.0;
 /// How long the thumbnail pipeline must be quiet before a screenshot counts as settled.
 const QUIET_PERIOD: Duration = Duration::from_millis(300);
 /// Screenshots (and `idle` script steps) wait at most this long for the UI to settle.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// What the viewer holds (shown in the preview pane, or full size in the right pane).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
+    Empty,
     Viewport,
     Image,
     Video,
-    Grid,
+    /// Text, Word, spreadsheet or PDF (read-only).
+    Document,
 }
 
 /// Folder-grid bookkeeping for the status bar; `generation` changes whenever the folder job
@@ -68,6 +83,8 @@ enum Page {
 struct FolderJob {
     generation: u64,
     file_count: usize,
+    folder_count: usize,
+    total_bytes: u64,
     loaded_status_pending: bool,
 }
 
@@ -81,7 +98,10 @@ struct AfterLoad {
 
 pub struct StlViewerApp {
     viewport: Viewport3D,
+    /// 3D rendering of medical volumes in the full view.
+    volume: crate::volume_page::VolumePage,
     image_viewer: ImageViewer,
+    docs: crate::doc_view::DocView,
     video: VideoPlayer,
     service: ThumbnailService,
     loader: ModelLoader,
@@ -89,17 +109,26 @@ pub struct StlViewerApp {
     grid: ThumbGrid,
     meta: Metadata,
     page: Page,
+    /// The right pane shows the viewer instead of the thumbnail grid.
+    full_view: bool,
+    /// The file in the viewer.
+    current: Option<PathBuf>,
     status: String,
     path_text: String,
     path_dirty: bool,
-    show_media: bool,
+    filter: FileFilter,
     loading: Option<String>,
     error: Option<String>,
     color_dialog: Option<(Color32, Color32)>,
-    /// QSplitter "sizer" widths of the sidebar and the right panel: the space is shared in
-    /// this ratio within each side's minimum (initialised on the first frame).
+    /// Files waiting for the user to confirm "Move to the Recycle Bin".
+    confirm_delete: Option<Vec<PathBuf>>,
+    fileops: crate::fileops::FileOps,
+    /// Sizer widths of the sidebar and the right panel: the space is shared in this ratio
+    /// within each side's minimum (initialised on the first frame).
     split: Option<[f32; 2]>,
-    /// Minimum window width last sent to the OS (Qt grows the window to fit its layout).
+    /// Share of the sidebar's height taken by the folder tree.
+    tree_share: f32,
+    /// Minimum window width last sent to the OS.
     min_window_w: f32,
     /// Move the path edit's cursor to the end after its text was set programmatically.
     path_cursor_to_end: bool,
@@ -108,8 +137,13 @@ pub struct StlViewerApp {
     folder: FolderJob,
     /// Folder shown in the grid (the last one opened).
     grid_folder: Option<PathBuf>,
-    /// Folder to return to with "Back" after a thumbnail was opened.
-    back_folder: Option<PathBuf>,
+    /// Text of the search box.
+    search_text: String,
+    /// When (input time) the typed text is searched for.
+    search_due: Option<f64>,
+    search_job: Option<crate::search::Job>,
+    /// The grid shows search results for this query (in [`Self::grid_folder`] and below).
+    search_shown: Option<String>,
     last_thumb_event: Instant,
     after_load: AfterLoad,
     /// Camera view shown in the "View:" dropdown (the last one applied).
@@ -144,6 +178,7 @@ impl StlViewerApp {
             .on_uncaptured_error(Arc::new(|e| log::error!("wgpu: {e}")));
 
         let viewport = Viewport3D::new(render_state);
+        let volume = crate::volume_page::VolumePage::new(render_state);
         let renderer = Arc::new(ThumbnailRenderer::new(
             render_state.device.clone(),
             render_state.queue.clone(),
@@ -163,45 +198,71 @@ impl StlViewerApp {
         let loader = ModelLoader::new(move || loader_ctx.request_repaint()).with_thumbnails(saver);
 
         let (mut root, initial_file) = startup_target(args.path.as_deref());
+        // A folder (or a file's folder) given on the command line opens in the grid, with
+        // the tree rooted one level up so that folder shows selected in it.
+        let start_folder = args.path.is_some().then(|| root.clone());
+        if let Some(parent) = start_folder.as_deref().and_then(Path::parent) {
+            root = parent.to_path_buf();
+        }
         // Without a [PATH] argument, start where the user left off.
         let resume = args.path.is_none() && args.select.is_none();
         if resume && let Some(saved_root) = Settings::existing_dir(&saved.tree_root) {
             root = saved_root;
         }
-        let show_media = args.show_media
-            || saved.show_media
-            || initial_file
-                .as_deref()
-                .is_some_and(|f| FileKind::from_path(f).is_media());
+        let mut filter = args
+            .filter
+            .or_else(|| saved.filter.as_deref().and_then(FileFilter::from_key))
+            .unwrap_or_default();
+        // A file given on the command line is always listed.
+        if let Some(f) = &initial_file
+            && !filter.accepts(f)
+        {
+            filter = FileFilter::All;
+        }
         let mut script = VecDeque::new();
         if let Some(s) = &args.script {
             script = script::parse(s)?.into();
         }
 
+        let mut tree = FileTree::new(root.clone(), true);
+        tree.set_folders_only(true);
         let mut app = Self {
             viewport,
+            volume,
             image_viewer: ImageViewer::new(),
+            docs: crate::doc_view::DocView::new(&ctx),
             video: VideoPlayer::new(),
             service,
             loader,
             path_text: display_path(&root),
-            tree: FileTree::new(root.clone(), show_media),
+            tree,
             grid: ThumbGrid::new(&ctx, reload),
             meta: Metadata::default(),
-            page: Page::Viewport,
+            page: Page::Empty,
+            full_view: false,
+            current: None,
             status: text::READY.into(),
             path_dirty: false,
-            show_media,
+            filter,
             loading: None,
             error: None,
             color_dialog: None,
+            confirm_delete: None,
+            fileops: Default::default(),
             split: None,
+            tree_share: saved
+                .tree_share
+                .filter(|s| (0.1..=0.9).contains(s))
+                .unwrap_or(DEFAULT_TREE_SHARE),
             min_window_w: 0.0,
             path_cursor_to_end: true,
             caret_epoch: 0.0,
             folder: FolderJob::default(),
             grid_folder: None,
-            back_folder: None,
+            search_text: String::new(),
+            search_due: None,
+            search_job: None,
+            search_shown: None,
             last_thumb_event: Instant::now(),
             view: ViewPreset::Isometric,
             zslider: Default::default(),
@@ -225,7 +286,17 @@ impl StlViewerApp {
             app.viewport
                 .set_color([r, g, b].map(|v| f32::from(v) / 255.0));
         }
-        app.grid.set_large(saved.large_icons);
+        app.grid.set_view(
+            saved
+                .view
+                .as_deref()
+                .and_then(GridView::from_key)
+                .unwrap_or(if saved.large_icons {
+                    GridView::Large
+                } else {
+                    GridView::Small
+                }),
+        );
         if let Some(order) = saved.sort.as_deref().and_then(SortOrder::from_key) {
             app.grid.set_sort(order);
         }
@@ -235,17 +306,18 @@ impl StlViewerApp {
             watch_ctx.request_repaint()
         });
         app.service.precache_dir(&root);
-        // Like Qt, the first widget in the focus chain (the path edit) starts focused.
-        app.ctx
-            .memory_mut(|m| m.request_focus(Id::new(PATH_EDIT_ID)));
         if let Some(file) = initial_file {
             app.select_path(&file);
+        } else if args.select.is_none() {
+            let folder = start_folder
+                .or_else(|| Settings::existing_dir(&saved.last_folder).filter(|_| resume))
+                .unwrap_or_else(|| root.clone());
+            app.select_path(&folder);
         }
         if let Some(sel) = &args.select {
             app.select_path(&absolute(sel));
-        } else if resume && let Some(folder) = Settings::existing_dir(&saved.last_folder) {
-            app.select_path(&folder);
         }
+        app.grid.request_focus();
         if args.color_picker {
             app.open_color_dialog();
         }
@@ -271,22 +343,38 @@ impl StlViewerApp {
         }
     }
 
-    /// Select `path` in the tree as if clicked (revealing it), then act on it.
+    /// Show `path`: a folder opens in the grid; a file opens its folder and is selected
+    /// and previewed there.
     fn select_path(&mut self, path: &Path) {
-        self.tree.select_and_reveal(path);
-        let resolved = self
-            .tree
-            .selected()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| path.to_path_buf());
-        self.on_selected(resolved);
+        if path.is_dir() || path.parent().is_none() {
+            self.tree.select_and_reveal(path);
+            let resolved = self
+                .tree
+                .selected()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| path.to_path_buf());
+            self.on_selected(resolved);
+            return;
+        }
+        if let Some(folder) = path.parent() {
+            let shown = self
+                .grid_folder
+                .as_deref()
+                .is_some_and(|g| crate::tree::same_path(g, folder));
+            if !shown {
+                self.select_path(folder);
+            }
+        }
+        if self.grid.select(path) {
+            self.preview_file(path.to_path_buf());
+        }
     }
 
     fn on_selected(&mut self, path: PathBuf) {
         if path.is_dir() {
             self.open_folder(&path);
         } else {
-            self.open_file(path);
+            self.select_path(&path);
         }
     }
 
@@ -301,6 +389,7 @@ impl StlViewerApp {
 
     fn cleanup_media(&mut self) {
         self.image_viewer.clear();
+        self.docs.clear();
         self.video.stop();
     }
 
@@ -309,15 +398,23 @@ impl StlViewerApp {
         self.loading = None;
     }
 
-    /// Python `_open_folder`.
-    fn open_folder(&mut self, folder: &Path) {
+    /// Empty the viewer (another folder is shown, or the file is filtered out).
+    fn clear_viewer(&mut self) {
         self.cancel_model_load();
         self.cleanup_media();
+        self.viewport.clear_model();
+        self.page = Page::Empty;
+        self.full_view = false;
+        self.current = None;
+        self.meta = Metadata::default();
+    }
+
+    fn open_folder(&mut self, folder: &Path) {
+        self.reset_search();
+        self.clear_viewer();
         self.service.cancel_precache();
-        self.page = Page::Grid;
         self.grid_folder = Some(folder.to_path_buf());
-        self.back_folder = None;
-        let listing = match crate::grid::list_folder(folder, self.show_media) {
+        let listing = match crate::grid::list_folder(folder, self.filter) {
             Ok(l) => l,
             Err(e) => {
                 self.status = text::dir_error(&e);
@@ -325,6 +422,7 @@ impl StlViewerApp {
             }
         };
         let total: u64 = listing.iter().map(|f| f.size).sum();
+        let folders = listing.iter().filter(|f| f.is_dir).count();
         self.stop_folder_job();
         let files = self.grid.set_files(listing);
         let count = files.len();
@@ -334,20 +432,51 @@ impl StlViewerApp {
         self.set_path_text(display_path(folder));
         self.status = text::folder(&text::basename(folder), count, total);
         self.folder.file_count = count;
+        self.folder.folder_count = folders;
+        self.folder.total_bytes = total;
         self.folder.loaded_status_pending = true;
     }
 
-    /// Python `_file_selected` for files.
-    fn open_file(&mut self, path: PathBuf) {
-        let kind = FileKind::from_path(&path);
-        if !kind.is_mesh() && !kind.is_media() {
+    /// List the grid's folder again after a file operation, keeping the shown file.
+    fn refresh_folder(&mut self) {
+        let Some(folder) = self.grid_folder.clone() else {
+            return;
+        };
+        if let Some(q) = self.search_shown.clone() {
+            // Search again so the results reflect the change.
+            self.start_search(&q);
             return;
         }
-        self.stop_folder_job();
+        let current = self.current.clone();
+        let full = self.full_view;
+        self.open_folder(&folder);
+        if let Some(c) = current.filter(|c| c.exists())
+            && self.grid.select(&c)
+        {
+            self.preview_file(c);
+            self.full_view = full && self.page != Page::Empty;
+        }
+    }
+
+    /// Load a file into the viewer (the preview pane, or the full view when open).
+    fn preview_file(&mut self, path: PathBuf) {
+        let kind = FileKind::from_path(&path);
+        if !kind.is_mesh() && !kind.is_media() && !kind.is_document() {
+            return;
+        }
+        if self
+            .current
+            .as_deref()
+            .is_some_and(|c| crate::tree::same_path(c, &path))
+        {
+            return;
+        }
         self.loader.cancel();
         self.cleanup_media();
-        if kind.is_media() {
+        self.current = Some(path.clone());
+        if kind.is_media() || kind.is_document() {
             self.loading = None;
+            self.viewport.clear_model();
             self.load_media(&path, kind);
             return;
         }
@@ -392,7 +521,6 @@ impl StlViewerApp {
         }
     }
 
-    /// Python `_load_media_file`.
     fn load_media(&mut self, path: &Path, kind: FileKind) {
         let name = text::basename(path);
         self.status = text::reading_media(&name);
@@ -440,11 +568,17 @@ impl StlViewerApp {
                 self.meta.set_svg(path, w, h, &size);
                 self.status = text::svg(&name, w, h, &size);
             }
-            FileKind::Webm => {
+            k if k.is_document() => {
+                self.page = Page::Document;
+                self.meta
+                    .set_document(path, crate::card_info::kind_label(k), &size, "\u{2026}");
+                self.docs.load(path);
+            }
+            FileKind::Video => {
                 self.page = Page::Video;
-                self.meta.set_webm(path, &size);
+                self.meta.set_video(path, &size);
                 self.status = match self.video.open(path) {
-                    Ok(()) => text::video(&name, &size),
+                    Ok(()) => text::video(&name, &text::ext_upper(path), &size),
                     Err(e) => text::video_failed(&e),
                 };
             }
@@ -452,56 +586,100 @@ impl StlViewerApp {
         }
     }
 
-    fn on_thumbnail_clicked(&mut self, path: PathBuf) {
-        self.stop_folder_job();
-        let folder = self.grid_folder.clone();
-        self.select_path(&path);
-        // Only once the file is open: opening it may not leave the grid (unsupported file).
-        if self.page != Page::Grid {
-            self.back_folder = folder;
-        }
-    }
-
-    /// "Back": return from a file opened from the grid to that folder's thumbnails.
-    fn back_to_folder(&mut self) {
-        if self.page == Page::Grid {
-            return;
-        }
-        if let Some(folder) = self.back_folder.take() {
-            self.select_path(&folder);
-        }
-    }
-
-    fn can_go_back(&self) -> bool {
-        self.page != Page::Grid && self.back_folder.is_some()
-    }
-
-    fn set_show_media(&mut self, on: bool) {
-        self.show_media = on;
-        self.tree.set_show_media(on);
-        if on {
-            self.status = text::MEDIA_ENABLED.into();
-        } else {
-            self.status = text::MEDIA_FILTERED.into();
-            let media_selected = self
-                .tree
-                .selected()
-                .is_some_and(|s| FileKind::from_path(s).is_media() && !s.is_dir());
-            if media_selected {
-                self.page = Page::Viewport;
+    fn on_grid_action(&mut self, action: GridAction) {
+        match action {
+            // Folder cards: double-click (Enter) goes into the folder.
+            GridAction::Open(path) if path.is_dir() => self.select_path(&path),
+            GridAction::Select(path) if path.is_dir() => {
+                self.cancel_model_load();
                 self.cleanup_media();
-                self.meta.set_loading();
-                self.tree.clear_selection();
-                self.status = text::MEDIA_CLEARED.into();
+                self.viewport.clear_model();
+                self.page = Page::Empty;
+                self.current = None;
+                self.meta = Metadata::default();
+                self.status = format!("Folder: {}", text::basename(&path));
+            }
+            GridAction::Sort(order) => self.set_sort(order),
+            GridAction::Copy(paths) => {
+                self.status = match crate::fileops::copy_to_clipboard(&paths) {
+                    Ok(()) => format!(
+                        "Copied {} to the clipboard",
+                        crate::fileops::items(paths.len())
+                    ),
+                    Err(e) => format!("Copy failed: {e}"),
+                };
+            }
+            GridAction::Paste => {
+                if let Some(folder) = self.grid_folder.clone()
+                    && !self.fileops.is_busy()
+                {
+                    self.fileops.paste(&self.ctx, folder);
+                }
+            }
+            GridAction::Duplicate(paths) => {
+                if !self.fileops.is_busy() {
+                    self.fileops.duplicate(&self.ctx, paths);
+                }
+            }
+            GridAction::Delete(paths) => {
+                if !paths.is_empty() && !self.fileops.is_busy() {
+                    self.confirm_delete = Some(paths);
+                }
+            }
+            GridAction::Select(path) => self.preview_file(path),
+            GridAction::Open(path) => {
+                self.preview_file(path);
+                if self.page != Page::Empty {
+                    self.full_view = true;
+                    // Arrow keys step through the files while the viewer is open.
+                    self.ctx.memory_mut(|m| {
+                        if let Some(id) = m.focused() {
+                            m.surrender_focus(id);
+                        }
+                    });
+                }
             }
         }
-        if let Some(sel) = self
-            .tree
-            .selected()
-            .filter(|s| s.is_dir())
-            .map(Path::to_path_buf)
-        {
-            self.open_folder(&sel);
+    }
+
+    /// "Back": from the full view to the folder's thumbnails (the file stays selected).
+    fn back_to_grid(&mut self) {
+        if self.full_view {
+            self.full_view = false;
+            if let Some(c) = self.current.clone() {
+                self.grid.select(&c);
+            }
+            self.grid.request_focus();
+        }
+    }
+
+    fn set_filter(&mut self, filter: FileFilter) {
+        if filter == self.filter {
+            return;
+        }
+        self.filter = filter;
+        if let Some(q) = self.search_shown.clone() {
+            self.start_search(&q);
+            return;
+        }
+        let current = self.current.clone();
+        if let Some(folder) = self.grid_folder.clone() {
+            self.open_folder(&folder);
+            // Keep showing the file when the new filter still lists it.
+            if let Some(c) = current.filter(|c| filter.accepts(c)) {
+                self.select_path(&c);
+            }
+        }
+        self.status = text::showing(filter.label());
+    }
+
+    fn set_sort(&mut self, order: SortOrder) {
+        let paths = self.grid.set_sort(order);
+        // Re-sorted while thumbnails are still being made: make them in the new order
+        // (cached ones come straight back).
+        if self.service.is_busy() {
+            self.service.start_folder(paths);
+            self.grid.generating = true;
         }
     }
 
@@ -510,6 +688,8 @@ impl StlViewerApp {
         self.set_path_text(display_path(&root));
         self.status = status;
         self.service.precache_dir(&root);
+        self.open_folder(&root);
+        self.status = text::navigated(&display_path(&root));
     }
 
     fn set_path_text(&mut self, text: String) {
@@ -521,8 +701,8 @@ impl StlViewerApp {
     /// Path edit: Enter, or focus loss after an edit. Returns whether the path was a folder.
     fn navigate_typed(&mut self) -> bool {
         let norm = text::normpath(self.path_text.trim());
-        // A bare drive ("c:") is its root, as in Qt; `absolute` would resolve it to the
-        // drive's current directory instead. Python shows the text as typed.
+        // A bare drive ("c:") is its root; `absolute` would resolve it to the drive's
+        // current directory instead.
         if let Some(root) = drive_root(&norm).filter(|r| r.is_dir()) {
             self.set_root(root, text::navigated(&norm));
             self.set_path_text(norm);
@@ -536,18 +716,36 @@ impl StlViewerApp {
             true
         } else {
             self.status = text::invalid_path(&norm);
-            self.set_path_text(display_path(self.tree.root()));
+            let shown = self
+                .grid_folder
+                .as_deref()
+                .unwrap_or_else(|| self.tree.root());
+            self.set_path_text(display_path(shown));
             false
         }
     }
 
+    /// "↑": the parent of the folder shown in the grid (it becomes the tree's root when it
+    /// is above it).
     fn navigate_up(&mut self) {
-        let current = PathBuf::from(display_path(self.tree.root()));
-        if let Some(parent) = current
+        let from = self
+            .grid_folder
+            .clone()
+            .unwrap_or_else(|| self.tree.root().to_path_buf());
+        let current = PathBuf::from(display_path(&from));
+        let Some(parent) = current
             .parent()
             .filter(|p| !p.as_os_str().is_empty() && *p != current)
-        {
-            let parent = parent.to_path_buf();
+            .map(Path::to_path_buf)
+        else {
+            return;
+        };
+        let inside_root = parent
+            .ancestors()
+            .any(|a| crate::tree::same_path(a, self.tree.root()));
+        if inside_root {
+            self.select_path(&parent);
+        } else {
             let shown = display_path(&parent);
             self.set_root(parent, text::navigated(&shown));
         }
@@ -564,17 +762,14 @@ impl StlViewerApp {
         }
     }
 
+    /// Prev / Next: the neighbouring card in the grid's order.
     fn step_file(&mut self, step: isize) {
-        let Some(current) = self.tree.selected().map(Path::to_path_buf) else {
+        let Some(current) = self.current.clone() else {
             return;
         };
-        if current.is_dir() {
-            return;
-        }
-        let Some(dir) = current.parent() else { return };
-        let files = crate::tree::visible_files(dir, self.show_media);
-        if let Some(target) = crate::tree::step_file(&files, &current, step) {
-            self.select_path(&target);
+        if let Some(target) = self.grid.step(&current, step) {
+            self.grid.select(&target);
+            self.preview_file(target);
         }
     }
 
@@ -609,18 +804,46 @@ impl StlViewerApp {
         if let Some(out) = self.loader.poll() {
             self.on_model_loaded(out);
         }
-        if std::mem::take(&mut self.folder.loaded_status_pending) {
+        self.sync_volume();
+        self.pump_search();
+        match self.docs.poll() {
+            Some(crate::doc_view::DocLoaded::Ok { status, contents }) => {
+                self.status = status;
+                if let Some(c) = self.current.clone() {
+                    let kind = crate::card_info::kind_label(FileKind::from_path(&c));
+                    let size = std::fs::metadata(&c)
+                        .map(|m| format_file_size(m.len()))
+                        .unwrap_or_else(|_| "-".into());
+                    self.meta.set_document(&c, kind, &size, &contents);
+                }
+            }
+            Some(crate::doc_view::DocLoaded::Err(e)) => {
+                self.status = format!("Cannot open the document: {e}")
+            }
+            None => {}
+        }
+        if let Some(done) = self.fileops.poll() {
+            self.status = done.message.clone();
+            if done.folder.is_some() && done.folder == self.grid_folder {
+                self.refresh_folder();
+                self.status = done.message;
+            }
+        }
+        if std::mem::take(&mut self.folder.loaded_status_pending) && self.current.is_none() {
             self.status = text::folder_loaded(self.folder.file_count);
         }
         let ppp = self.ctx.pixels_per_point();
         self.grid.pump(ppp);
+        let quiet = self.current.is_some();
         for event in self.service.poll() {
             self.last_thumb_event = Instant::now();
             match event {
                 ThumbEvent::Queued { total } => {
                     self.grid.generating = total > 0;
                     if total > 0 {
-                        self.status = text::generating(total);
+                        if !quiet {
+                            self.status = text::generating(total);
+                        }
                         self.grid.progress = Some((0, total));
                     }
                 }
@@ -631,21 +854,69 @@ impl StlViewerApp {
                     current,
                 } => {
                     self.grid.progress = Some((done, total));
-                    self.status = text::rendering(done + 1, total, &current);
+                    if !quiet {
+                        self.status = text::rendering(done + 1, total, &current);
+                    }
                 }
                 ThumbEvent::Finished { total } => {
                     self.grid.progress = None;
                     self.grid.generating = false;
-                    if total > 0 {
-                        self.status = text::all_ready(total, self.grid.len());
+                    if total > 0 && !quiet {
+                        self.status = match &self.search_shown {
+                            Some(q) => format!(
+                                "All {total} thumbnails ready  \u{2014}  {} search results for \u{201C}{q}\u{201D}",
+                                self.grid.len()
+                            ),
+                            None => text::all_ready(total, self.grid.len()),
+                        };
                     }
                 }
             }
         }
     }
 
+    /// The viewer shows the current medical scan as a volume (2D slices or 3D).
+    fn shows_volume(&self) -> bool {
+        self.wants_volume() && !self.volume.failed()
+    }
+
+    fn wants_volume(&self) -> bool {
+        self.page == Page::Image
+            && self
+                .current
+                .as_deref()
+                .is_some_and(|c| self.volume.wants(c))
+    }
+
+    /// Load the current scan's volume while it is shown; report finished loads.
+    fn sync_volume(&mut self) {
+        if self.wants_volume()
+            && let Some(c) = self.current.clone()
+        {
+            self.volume.request(&c, &self.ctx);
+        } else if !self
+            .current
+            .as_deref()
+            .is_some_and(stlv_media::is_volume_format)
+        {
+            // Free the GPU copy once no scan is selected.
+            self.volume.clear();
+        }
+        match self.volume.poll() {
+            Some(crate::volume_page::Loaded::Ok(status)) => self.status = status,
+            Some(crate::volume_page::Loaded::Err(e)) => {
+                self.status = format!("Volume view not available: {e}");
+            }
+            None => {}
+        }
+    }
+
     fn settled(&self) -> bool {
-        !self.loader.is_loading()
+        !self.volume.is_loading()
+            && !self.docs.is_loading()
+            && self.search_job.is_none()
+            && self.search_due.is_none()
+            && !self.loader.is_loading()
             && !self.service.is_busy()
             && self.grid.progress.is_none()
             && !self.grid.is_busy()
@@ -656,18 +927,21 @@ impl StlViewerApp {
     // -----------------------------------------------------------------------------------------
     // Layout
 
-    /// The sidebar's minimum width: Qt's `minimumSizeHint`, which grows with metadata values
-    /// that cannot wrap (e.g. the elided path).
+    /// The sidebar's minimum width, which grows with metadata values that cannot wrap
+    /// (e.g. the elided path) while the details are shown.
     fn sidebar_min_width(&self, ui: &Ui) -> f32 {
-        let chrome = 2.0 * (SIDEBAR_MARGIN + widgets::GROUP_INSET_SIDE);
-        (self.meta.min_width(ui) + chrome).ceil().max(MIN_SIDEBAR_W)
+        if !self.full_view {
+            return MIN_SIDEBAR_W;
+        }
+        (self.meta.min_width(ui) + 2.0 * PAD)
+            .ceil()
+            .max(MIN_SIDEBAR_W)
     }
 
-    /// Qt never lets the window be narrower than its layout's minimum and grows it when the
-    /// minimum increases (e.g. a long unbreakable metadata value); `window` is the current
-    /// inner size. On the first frame the window grows to `preferred` instead when that is
-    /// wider, so it does not open at exactly the minimum, where the splitter has no room
-    /// to move.
+    /// Never let the window be narrower than the layout's minimum, and grow it when the
+    /// minimum increases; `window` is the current inner size. On the first frame the window
+    /// grows to `preferred` instead when that is wider, so it does not open at exactly the
+    /// minimum, where the splitter has no room to move.
     fn enforce_min_window_width(&mut self, width: f32, preferred: f32, window: Vec2) {
         let width = width.ceil();
         if width == self.min_window_w {
@@ -689,84 +963,66 @@ impl StlViewerApp {
         }
     }
 
-    fn sidebar_ui(&mut self, ui: &mut Ui, rect: Rect, frame: &eframe::Frame) {
+    /// Path, ↑, Browse… on the left; Show / Sort dropdowns and the icon size on the right.
+    fn toolbar_ui(&mut self, ui: &mut Ui, rect: Rect, frame: &eframe::Frame) {
         let painter = ui.painter();
         painter.rect_filled(rect, 0.0, theme::SIDEBAR_BG);
-        painter.vline(
-            rect.right() - 0.5,
-            rect.y_range(),
+        painter.hline(
+            rect.x_range(),
+            rect.bottom() - 0.5,
             Stroke::new(1.0, theme::BORDER),
         );
-        // Margins 15/20/15/15.
-        let inner = Rect::from_min_max(
-            rect.min + vec2(SIDEBAR_MARGIN, 20.0),
-            rect.max - vec2(SIDEBAR_MARGIN, 15.0),
-        );
+        let cy = rect.center().y;
+        let style = ButtonStyle::normal();
+        let font = fonts::regular(12.0);
+        let at =
+            |x: f32, size: Vec2| Rect::from_min_size(pos2(x, (cy - size.y / 2.0).round()), size);
 
-        // Header: ⚡ + title (row spacing 15, inherited from the sidebar layout).
-        let title =
-            painter.layout_no_wrap("STL 3D View".into(), fonts::bold(16.0), theme::TEXT_STRONG);
-        let cy = inner.top() + HEADER_H / 2.0;
-        emoji::paint(
-            ui,
-            icons::BOLT,
-            20.0,
-            pos2(inner.left() + HEADER_BOLT_W / 2.0, cy),
-            theme::ACCENT,
+        // Right side, laid out from the right edge.
+        let mut right = rect.right() - PAD;
+        let bh = widgets::button_size(ui, "Ag", &style).y;
+        let view_items: Vec<&str> = GridView::ALL.iter().map(|v| v.label()).collect();
+        let view_size = widgets::combo_size(ui, &view_items);
+        let icons_rect = at(right - view_size.x, view_size);
+        right = icons_rect.left() - DECK_SPACING;
+        let sort_items = ThumbGrid::sort_items();
+        let sort_size = widgets::combo_size(ui, &sort_items);
+        let sort_rect = at(right - sort_size.x, sort_size);
+        let sort_label = widgets::layout_text(ui, "Sort:", font.clone(), theme::TEXT);
+        right = sort_rect.left() - LABEL_GAP - sort_label.size().x;
+        let sort_label_pos = pos2(right, cy - sort_label.size().y / 2.0);
+        right -= DECK_SPACING;
+        let filter_items: Vec<&str> = FileFilter::ALL.iter().map(|f| f.label()).collect();
+        let filter_size = widgets::combo_size(ui, &filter_items);
+        let filter_rect = at(right - filter_size.x, filter_size);
+        let filter_label = widgets::layout_text(ui, "Show:", font.clone(), theme::TEXT);
+        right = filter_rect.left() - LABEL_GAP - filter_label.size().x;
+        let filter_label_pos = pos2(right, cy - filter_label.size().y / 2.0);
+        right -= DECK_SPACING;
+        // Search box before the dropdowns; it gives up width before the path edit does.
+        let search_w = (right - rect.left() - 330.0).clamp(SEARCH_MIN_W, SEARCH_W);
+        let search_rect = Rect::from_min_max(
+            pos2(right - search_w, cy - bh / 2.0),
+            pos2(right, cy + bh / 2.0),
         );
-        let title_pos = pos2(
-            inner.left() + HEADER_BOLT_W + SECTION_SPACING,
-            cy - title.size().y / 2.0,
-        );
-        painter.galley(title_pos.round(), title, theme::TEXT_STRONG);
+        right = search_rect.left() - DECK_SPACING;
 
-        // Details group pinned to the bottom, browser group fills the rest.
-        let meta_layout = self
-            .meta
-            .layout(ui, inner.width() - 2.0 * widgets::GROUP_INSET_SIDE);
-        let meta_h = meta_layout.height + widgets::group_chrome_height();
-        let browser_top = inner.top() + HEADER_H + SECTION_SPACING;
-        let meta_top = (inner.bottom() - meta_h).max(browser_top + 160.0 + SECTION_SPACING);
-        let meta_rect = Rect::from_min_max(
-            pos2(inner.left(), meta_top),
-            pos2(inner.right(), meta_top + meta_h),
-        );
-        let browser_rect = Rect::from_min_max(
-            pos2(inner.left(), browser_top),
-            pos2(inner.right(), meta_top - SECTION_SPACING),
-        );
-
-        let clip = ui.clip_rect().intersect(rect);
-        let mut side = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("sidebar"));
-        side.set_clip_rect(clip);
-        self.browser_group(&mut side, browser_rect, frame);
-        let content = widgets::group_box(&side, meta_rect, &self.meta.title);
-        if let Some(path) = self.meta.paint(&mut side, content, meta_layout) {
-            self.copy_path(path);
-        }
-    }
-
-    fn browser_group(&mut self, ui: &mut Ui, rect: Rect, frame: &eframe::Frame) {
-        let c = widgets::group_box(ui, rect, "FileSystem Browser");
-
-        // Row 1: path edit | ↑ | Browse...
-        let browse_style = ButtonStyle::compact(11.0, vec2(8.0, 4.0));
-        let up_style = ButtonStyle::compact(14.0, vec2(4.0, 4.0)).width(28.0);
-        let browse = widgets::button_size(ui, "Browse...", &browse_style);
+        // Left side: ↑, Browse…, then the path edit up to the dropdowns.
+        let up_style = ButtonStyle::compact(14.0, vec2(4.0, 4.0)).width(30.0);
         let up = widgets::button_size(ui, "\u{2191}", &up_style);
-        let edit_h: f32 = 25.0;
-        let row_h = edit_h.max(browse.y).max(up.y);
-        let cy = c.top() + row_h / 2.0;
-        let browse_rect = Rect::from_center_size(pos2(c.right() - browse.x / 2.0, cy), browse);
-        let up_rect =
-            Rect::from_center_size(pos2(browse_rect.left() - ROW_SPACING - up.x / 2.0, cy), up);
+        let up_rect = at(rect.left() + PAD, vec2(up.x, bh));
+        let browse_size = widgets::button_size(ui, "Browse...", &style);
+        let browse_rect = at(up_rect.right() + 4.0, browse_size);
+        let edit_h = bh;
         let edit_rect = Rect::from_min_max(
-            pos2(c.left(), cy - edit_h / 2.0),
-            pos2(up_rect.left() - ROW_SPACING, cy + edit_h / 2.0),
+            pos2(browse_rect.right() + 6.0, cy - edit_h / 2.0),
+            pos2(right.max(browse_rect.right() + 60.0), cy + edit_h / 2.0),
         );
-        self.path_edit(ui, edit_rect);
-        let up_resp = widgets::button_at(ui, up_rect, Id::new("up_button"), "\u{2191}", &up_style);
-        if up_resp.on_hover_text(text::UP_TOOLTIP).clicked() {
+
+        if widgets::button_at(ui, up_rect, Id::new("up_button"), "\u{2191}", &up_style)
+            .on_hover_text(text::UP_TOOLTIP)
+            .clicked()
+        {
             self.navigate_up();
         }
         if widgets::button_at(
@@ -774,39 +1030,271 @@ impl StlViewerApp {
             browse_rect,
             Id::new("browse_button"),
             "Browse...",
-            &browse_style,
+            &style,
         )
+        .on_hover_text("Choose the folder tree's root")
         .clicked()
         {
             self.browse(frame);
         }
+        self.path_edit(ui, edit_rect);
+        self.search_edit(ui, search_rect);
 
-        // Row 2: Show Images & Media.
-        let font = fonts::regular(12.0);
-        let label = "Show Images & Media";
-        let size = widgets::checkbox_size(ui, label, &font);
-        let cb_rect = Rect::from_min_size(pos2(c.left(), c.top() + row_h + ROW_SPACING), size);
-        let mut on = self.show_media;
-        if widgets::checkbox_at(ui, cb_rect, Id::new("show_media"), &mut on, label, &font) {
-            self.set_show_media(on);
+        ui.painter()
+            .galley(filter_label_pos.round(), filter_label, theme::TEXT);
+        let current = FileFilter::ALL
+            .iter()
+            .position(|&f| f == self.filter)
+            .unwrap_or(0);
+        if let Some(i) = widgets::combo_at(
+            ui,
+            filter_rect,
+            Id::new("filter_combo"),
+            current,
+            &filter_items,
+        ) {
+            self.set_filter(FileFilter::ALL[i]);
         }
+        ui.painter()
+            .galley(sort_label_pos.round(), sort_label, theme::TEXT);
+        let order = self.grid.sort_order();
+        let current = SortOrder::ALL.iter().position(|&o| o == order).unwrap_or(0);
+        if let Some(i) =
+            widgets::combo_at(ui, sort_rect, Id::new("grid_sort"), current, &sort_items)
+        {
+            self.set_sort(SortOrder::ALL[i]);
+        }
+        let view = self.grid.view();
+        let current = GridView::ALL.iter().position(|&v| v == view).unwrap_or(0);
+        if let Some(i) =
+            widgets::combo_at(ui, icons_rect, Id::new("grid_view"), current, &view_items)
+        {
+            self.grid.set_view(GridView::ALL[i]);
+        }
+    }
 
-        // Tree.
-        let tree_rect = Rect::from_min_max(pos2(c.left(), cb_rect.bottom() + ROW_SPACING), c.max);
-        if tree_rect.height() > 20.0 {
-            for action in self.tree.show(ui, tree_rect) {
-                self.on_tree_action(action);
+    /// The search box: searches the grid's folder and its subfolders as you type.
+    fn search_edit(&mut self, ui: &mut Ui, rect: Rect) {
+        let id = Id::new(SEARCH_EDIT_ID);
+        let modal_open = self.error.is_some() || self.color_dialog.is_some();
+        let focused = !modal_open && ui.memory(|m| m.has_focus(id));
+        let border = if focused || self.search_shown.is_some() {
+            theme::ACCENT
+        } else {
+            theme::BUTTON_BORDER
+        };
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(2),
+            theme::PANEL_BG,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        let font = fonts::regular(12.0);
+        // Magnifier on the left, a clear button on the right while there is text.
+        let icon_w = 20.0;
+        ui.painter().text(
+            pos2(rect.left() + 11.0, rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            "\u{1F50D}",
+            fonts::regular(11.0),
+            theme::TEXT_MUTED,
+        );
+        let has_text = !self.search_text.is_empty();
+        let clear_rect = Rect::from_center_size(
+            pos2(rect.right() - 11.0, rect.center().y),
+            vec2(18.0, rect.height() - 4.0),
+        );
+        let inner = Rect::from_min_max(
+            pos2(rect.left() + icon_w, rect.top() + 4.0),
+            pos2(
+                if has_text {
+                    clear_rect.left()
+                } else {
+                    rect.right() - 6.0
+                },
+                rect.bottom() - 4.0,
+            ),
+        );
+        let edit = TextEdit::singleline(&mut self.search_text)
+            .id(id)
+            .font(font.clone())
+            .text_color(theme::PATH_EDIT_FOCUS_TEXT)
+            .frame(egui::Frame::NONE)
+            .margin(Margin::ZERO)
+            .desired_width(inner.width())
+            .vertical_align(egui::Align::Center)
+            .hint_text(
+                egui::RichText::new("Search folder and subfolders")
+                    .color(theme::TEXT_MUTED)
+                    .font(font),
+            );
+        let mut edit_ui = ui.new_child(UiBuilder::new().max_rect(inner).id_salt("search_area"));
+        edit_ui.set_clip_rect(inner.intersect(ui.clip_rect()));
+        caret_blink(&mut edit_ui, focused, self.caret_epoch);
+        let resp = edit_ui.put(inner, edit);
+        let now = ui.input(|i| i.time);
+        if resp.changed() {
+            self.caret_epoch = now;
+            self.search_due = Some(now + SEARCH_DELAY);
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(SEARCH_DELAY));
+        }
+        let (enter, esc) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if resp.lost_focus() && enter {
+            // Search now, and keep typing.
+            self.search_due = Some(now);
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+        if (focused || resp.lost_focus()) && esc {
+            self.clear_search();
+        }
+        if has_text {
+            let hit = ui
+                .interact(clear_rect, Id::new("search_clear"), Sense::click())
+                .on_hover_text("Clear the search");
+            let color = if hit.hovered() {
+                theme::TEXT_STRONG
+            } else {
+                theme::TEXT_MUTED
+            };
+            ui.painter().text(
+                clear_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "\u{2715}",
+                fonts::regular(11.0),
+                color,
+            );
+            if hit.clicked() {
+                self.clear_search();
             }
+        }
+        resp.on_hover_text(
+            "Find files by name in this folder and all its subfolders.\n\
+             Several words must all appear; * and ? are wildcards (e.g. *.3mf).\n\
+             Esc clears the search.",
+        );
+    }
+
+    /// Empty the search box and, if results were shown, list the folder again.
+    fn clear_search(&mut self) {
+        self.search_text.clear();
+        self.search_due = None;
+        self.search_job = None;
+        if self.search_shown.is_some()
+            && let Some(folder) = self.grid_folder.clone()
+        {
+            self.open_folder(&folder);
+        }
+    }
+
+    /// Forget the search (another folder is opened).
+    fn reset_search(&mut self) {
+        self.search_text.clear();
+        self.search_due = None;
+        self.search_job = None;
+        self.search_shown = None;
+        self.grid.search_root = None;
+    }
+
+    fn start_search(&mut self, query: &str) {
+        let Some(root) = self.grid_folder.clone() else {
+            return;
+        };
+        self.search_job = Some(crate::search::Job::start(
+            &root,
+            query,
+            self.filter,
+            &self.ctx,
+        ));
+        self.status = format!("Searching for \u{201C}{query}\u{201D}\u{2026}");
+    }
+
+    /// Starts a due search and shows finished results.
+    fn pump_search(&mut self) {
+        let now = self.ctx.input(|i| i.time);
+        if self.search_due.is_some_and(|t| now >= t) {
+            self.search_due = None;
+            let q = self.search_text.trim().to_string();
+            if q.is_empty() {
+                self.clear_search();
+            } else {
+                self.start_search(&q);
+            }
+        } else if let Some(t) = self.search_due {
+            self.ctx
+                .request_repaint_after(std::time::Duration::from_secs_f64((t - now).max(0.01)));
+        }
+        let Some(job) = &self.search_job else {
+            return;
+        };
+        let mut done = None;
+        for msg in job.poll() {
+            match msg {
+                crate::search::Msg::Progress { folders, found } => {
+                    self.status = format!(
+                        "Searching for \u{201C}{}\u{201D}\u{2026}  {found} found in {folders} folders",
+                        job.query
+                    );
+                }
+                crate::search::Msg::Done(outcome) => done = Some(outcome),
+            }
+        }
+        if let Some(outcome) = done
+            && let Some(job) = self.search_job.take()
+        {
+            self.show_search_results(&job.root, &job.query, outcome);
+        }
+    }
+
+    fn show_search_results(&mut self, root: &Path, query: &str, out: crate::search::Outcome) {
+        let current = self.current.clone();
+        let full = self.full_view;
+        self.clear_viewer();
+        self.service.cancel_precache();
+        self.stop_folder_job();
+        let total: u64 = out.results.iter().map(|f| f.size).sum();
+        self.grid.search_root = Some(root.to_path_buf());
+        let files = self.grid.set_files(out.results);
+        let count = files.len();
+        self.service.start_folder(files);
+        self.grid.generating = true;
+        self.search_shown = Some(query.to_string());
+        self.folder.file_count = count;
+        self.folder.folder_count = 0;
+        self.folder.total_bytes = total;
+        self.status = format!(
+            "{count} {} matching \u{201C}{query}\u{201D} in {} and {} subfolders{}",
+            if count == 1 { "file" } else { "files" },
+            text::basename(root),
+            out.folders.saturating_sub(1),
+            if out.truncated {
+                format!(" (showing the first {})", crate::search::MAX_RESULTS)
+            } else {
+                String::new()
+            }
+        );
+        // Keep showing the file when it is among the results (e.g. after a file operation).
+        if let Some(c) = current
+            && self.grid.select(&c)
+        {
+            self.preview_file(c);
+            self.full_view = full && self.page != Page::Empty;
         }
     }
 
     fn path_edit(&mut self, ui: &mut Ui, rect: Rect) {
         let id = Id::new(PATH_EDIT_ID);
-        // A modal dialog deactivates the main window, so Qt draws the edit unfocused.
+        // A modal dialog deactivates the main window, so the edit is drawn unfocused.
         let modal_open = self.error.is_some() || self.color_dialog.is_some();
         let focused = !modal_open && ui.memory(|m| m.has_focus(id));
         if std::mem::take(&mut self.path_cursor_to_end) {
-            // QLineEdit::setText leaves the cursor at the end, scrolled into view.
+            // Like QLineEdit::setText: the cursor at the end, scrolled into view.
             let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
             let end = egui::text::CCursor::new(self.path_text.chars().count());
             state
@@ -817,20 +1305,20 @@ impl StlViewerApp {
         let border = if focused {
             theme::ACCENT
         } else {
-            theme::BORDER_SUBTLE
+            theme::BUTTON_BORDER
         };
         ui.painter().rect(
             rect,
-            egui::CornerRadius::same(4),
+            egui::CornerRadius::same(2),
             theme::PANEL_BG,
             Stroke::new(1.0, border),
             egui::StrokeKind::Inside,
         );
-        let font = fonts::bold(11.0);
+        let font = fonts::regular(12.0);
         // Text area inside the 1 px border and `padding: 3px 6px`; the editor is clipped to it.
         let inner = rect.shrink2(vec2(7.0, 4.0));
-        // Unfocused, Qt shows the end of a long path; egui would show its start, so the
-        // idle text is painted by hand on top of a transparent editor.
+        // Unfocused, show the end of a long path; egui would show its start, so the idle
+        // text is painted by hand on top of a transparent editor.
         let color = if focused {
             theme::PATH_EDIT_FOCUS_TEXT
         } else {
@@ -870,7 +1358,7 @@ impl StlViewerApp {
         if !focused && !self.path_text.is_empty() {
             let g = ui
                 .painter()
-                .layout_no_wrap(self.path_text.clone(), font, theme::TEXT_MUTED);
+                .layout_no_wrap(self.path_text.clone(), font, theme::TEXT_BRIGHT);
             let x = if g.size().x > inner.width() {
                 inner.right() - g.size().x
             } else {
@@ -879,13 +1367,13 @@ impl StlViewerApp {
             let pos = pos2(x, inner.center().y - g.size().y / 2.0);
             ui.painter()
                 .with_clip_rect(inner.intersect(ui.clip_rect()))
-                .galley(pos.round(), g, theme::TEXT_MUTED);
+                .galley(pos.round(), g, theme::TEXT_BRIGHT);
         }
         if resp.lost_focus() {
             let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
             if enter || self.path_dirty {
                 let valid = self.navigate_typed();
-                // egui drops focus on Enter; Python clears it only after a valid path.
+                // egui drops focus on Enter; keep it after an invalid path.
                 if enter && !valid {
                     ui.memory_mut(|m| m.request_focus(id));
                 }
@@ -893,11 +1381,188 @@ impl StlViewerApp {
         }
     }
 
-    fn right_ui(&mut self, ui: &mut Ui, rect: Rect) {
-        let deck = Rect::from_min_max(pos2(rect.left(), rect.bottom() - DECK_H), rect.max);
-        let page = Rect::from_min_max(rect.min, pos2(rect.right(), deck.top()));
-        let mut page_ui = ui.new_child(UiBuilder::new().max_rect(page).id_salt("page"));
-        page_ui.set_clip_rect(ui.clip_rect().intersect(page));
+    /// Folder tree above, preview (or, with the full view open, the file's details) below.
+    fn sidebar_ui(&mut self, ui: &mut Ui, rect: Rect) {
+        ui.painter().rect_filled(rect, 0.0, theme::SIDEBAR_BG);
+        let avail = (rect.height() - SPLITTER_W).max(0.0);
+        let tree_h = (avail * self.tree_share)
+            .min(avail - MIN_PREVIEW_H)
+            .max(MIN_TREE_H)
+            .round();
+        let tree_rect = Rect::from_min_size(rect.min, vec2(rect.width(), tree_h));
+        let handle = Rect::from_min_size(
+            pos2(rect.left(), tree_rect.bottom()),
+            vec2(rect.width(), SPLITTER_W),
+        );
+        let pane = Rect::from_min_max(pos2(rect.left(), handle.bottom()), rect.max);
+
+        let mut side = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("sidebar"));
+        side.set_clip_rect(ui.clip_rect().intersect(rect));
+        if tree_rect.height() > 20.0 {
+            for action in self.tree.show(&mut side, tree_rect) {
+                self.on_tree_action(action);
+            }
+        }
+        self.hsplitter(&mut side, handle, rect);
+        if self.full_view {
+            self.details_pane(&mut side, pane);
+        } else {
+            self.preview_pane(&mut side, pane);
+        }
+    }
+
+    /// Drag handle between the tree and the preview.
+    fn hsplitter(&mut self, ui: &mut Ui, handle: Rect, sidebar: Rect) {
+        ui.painter().rect_filled(handle, 0.0, theme::SIDEBAR_BG);
+        let resp = ui.interact(handle, Id::new("tree_splitter"), Sense::drag());
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        if resp.dragged()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            let avail = (sidebar.height() - SPLITTER_W).max(1.0);
+            let tree_h = (p.y - sidebar.top() - SPLITTER_W / 2.0)
+                .clamp(MIN_TREE_H, (avail - MIN_PREVIEW_H).max(MIN_TREE_H));
+            self.tree_share = (tree_h / avail).clamp(0.05, 0.95);
+        }
+    }
+
+    /// A pane with a title strip; returns the content rect.
+    fn pane_frame(ui: &Ui, rect: Rect, title: &str) -> Rect {
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            0.0,
+            theme::PANEL_BG,
+            Stroke::new(1.0, theme::BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+        let strip = Rect::from_min_size(rect.min, vec2(rect.width(), PANE_TITLE_H));
+        painter.rect_filled(strip.shrink(1.0), 0.0, theme::SIDEBAR_BG);
+        painter.hline(
+            strip.x_range(),
+            strip.bottom() - 0.5,
+            Stroke::new(1.0, theme::BORDER_SUBTLE),
+        );
+        let g = widgets::elided_right(
+            ui,
+            title,
+            fonts::regular(12.0),
+            theme::TEXT,
+            strip.width() - 2.0 * PAD,
+        );
+        painter.galley(
+            pos2(strip.left() + PAD, strip.center().y - g.size().y / 2.0).round(),
+            g,
+            theme::TEXT,
+        );
+        Rect::from_min_max(
+            pos2(rect.left() + 1.0, strip.bottom()),
+            rect.max - vec2(1.0, 1.0),
+        )
+    }
+
+    fn preview_pane(&mut self, ui: &mut Ui, rect: Rect) {
+        let content = Self::pane_frame(ui, rect, "Preview");
+        if content.height() < INFO_H + 20.0 {
+            return;
+        }
+        let view = Rect::from_min_max(
+            content.min,
+            pos2(content.right(), content.bottom() - INFO_H),
+        );
+        let info = Rect::from_min_max(pos2(content.left(), view.bottom()), content.max);
+        self.viewer_ui(ui, view, false);
+        let painter = ui.painter();
+        painter.rect_filled(info, 0.0, theme::SIDEBAR_BG);
+        painter.hline(
+            info.x_range(),
+            info.top() + 0.5,
+            Stroke::new(1.0, theme::BORDER_SUBTLE),
+        );
+        let line = self.preview_summary();
+        let g = widgets::elided_right(
+            ui,
+            &line,
+            fonts::regular(11.0),
+            theme::TEXT,
+            info.width() - 2.0 * PAD,
+        );
+        painter.galley(
+            pos2(info.left() + PAD, info.center().y - g.size().y / 2.0).round(),
+            g,
+            theme::TEXT,
+        );
+        if self.page != Page::Empty {
+            let resp = ui.interact(view, Id::new("preview_open"), Sense::hover());
+            resp.on_hover_text("Double-click the thumbnail (or press Enter) to open it full size");
+        }
+    }
+
+    /// One line under the preview: size, type and the main facts of the file.
+    fn preview_summary(&self) -> String {
+        if self.page == Page::Empty {
+            return match &self.grid_folder {
+                Some(_) => "Click a thumbnail to preview it".into(),
+                None => String::new(),
+            };
+        }
+        let skip = |v: &str| matches!(v, "" | "-" | "N/A" | "Loading...");
+        let mut parts: Vec<String> = Vec::new();
+        let mut push = |v: &str, suffix: &str| {
+            if !skip(v) {
+                parts.push(format!("{v}{suffix}"));
+            }
+        };
+        match self.page {
+            Page::Viewport => {
+                push(self.meta.value(Field::Bounds), "");
+                push(self.meta.value(Field::Triangles), " triangles");
+                push(self.meta.value(Field::FileSize), "");
+                push(self.meta.value(Field::Format), "");
+            }
+            _ => {
+                push(self.meta.value(Field::Bounds), "");
+                push(self.meta.value(Field::Format), "");
+                push(self.meta.value(Field::Volume), "");
+            }
+        }
+        if let Some(t) = self
+            .current
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok())
+            .and_then(crate::card_info::local_time)
+        {
+            parts.push(t);
+        }
+        parts.join("   ")
+    }
+
+    fn details_pane(&mut self, ui: &mut Ui, rect: Rect) {
+        let content = Self::pane_frame(ui, rect, &self.meta.title.clone());
+        let inner = content.shrink(PAD);
+        if inner.width() < 20.0 || inner.height() < 20.0 {
+            return;
+        }
+        let layout = self.meta.layout(ui, inner.width());
+        let mut child = ui.new_child(UiBuilder::new().max_rect(inner).id_salt("details"));
+        child.set_clip_rect(ui.clip_rect().intersect(inner));
+        if let Some(path) = self.meta.paint(&mut child, inner, layout) {
+            self.copy_path(path);
+        }
+    }
+
+    /// The loaded file: 3D view (with the cross-section slider), image or
+    /// video; an empty, grey area otherwise.
+    fn viewer_ui(&mut self, ui: &mut Ui, rect: Rect, full: bool) {
+        let mut page_ui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(if full {
+            "page"
+        } else {
+            "preview"
+        }));
+        page_ui.set_clip_rect(ui.clip_rect().intersect(rect));
         match self.page {
             Page::Viewport => {
                 let view = self.viewport.show(&mut page_ui).rect;
@@ -908,48 +1573,78 @@ impl StlViewerApp {
                     self.viewport.set_clip_z(self.zslider.range(z));
                 }
                 if let Some(msg) = &self.loading {
-                    overlay::show(&mut page_ui, page, msg);
+                    overlay::show(&mut page_ui, rect, msg);
                 }
             }
+            Page::Image if self.shows_volume() => {
+                self.volume.ui(&mut page_ui, rect, full);
+            }
             Page::Image => {
-                page_ui.painter().rect_filled(page, 0.0, theme::VIEWER_BG);
+                page_ui.painter().rect_filled(rect, 0.0, theme::VIEWER_BG);
                 self.image_viewer.show(&mut page_ui);
             }
             Page::Video => {
-                page_ui.painter().rect_filled(page, 0.0, theme::VIEWER_BG);
+                page_ui.painter().rect_filled(rect, 0.0, theme::VIEWER_BG);
                 self.video.show(&mut page_ui);
             }
-            Page::Grid => {
-                if let Some(path) = self.grid.show(&mut page_ui, page) {
-                    self.on_thumbnail_clicked(path);
-                }
-                // Re-sorted while thumbnails are still being made: make them in the new
-                // order (cached ones come straight back).
-                if let Some(paths) = self.grid.take_resorted()
-                    && self.service.is_busy()
-                {
-                    self.service.start_folder(paths);
-                    self.grid.generating = true;
-                }
+            Page::Document => self.docs.show(&mut page_ui, rect),
+            Page::Empty => {
+                page_ui.painter().rect_filled(rect, 0.0, theme::PANEL_BG);
             }
         }
+    }
+
+    fn right_ui(&mut self, ui: &mut Ui, rect: Rect) {
+        if !self.full_view {
+            let mut grid_ui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("grid_page"));
+            grid_ui.set_clip_rect(ui.clip_rect().intersect(rect));
+            if let Some(action) = self.grid.show(&mut grid_ui, rect) {
+                self.on_grid_action(action);
+            }
+            return;
+        }
+        let deck = Rect::from_min_max(pos2(rect.left(), rect.bottom() - DECK_H), rect.max);
+        let page = Rect::from_min_max(rect.min, pos2(rect.right(), deck.top()));
+        self.viewer_ui(ui, page, true);
         self.deck_ui(ui, deck);
     }
 
+    /// Controls under the full view.
     fn deck_ui(&mut self, ui: &mut Ui, rect: Rect) {
         let painter = ui.painter();
         painter.rect_filled(rect, 0.0, theme::SIDEBAR_BG);
-        painter.vline(
-            rect.left() + 0.5,
-            rect.y_range(),
+        painter.hline(
+            rect.x_range(),
+            rect.top() + 0.5,
             Stroke::new(1.0, theme::BORDER),
         );
         let mut deck = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("deck"));
         deck.set_clip_rect(ui.clip_rect().intersect(rect));
         let ui = &mut deck;
         let style = ButtonStyle::normal();
-        let layout = DeckLayout::new(ui, rect.left() + DECK_MARGIN, rect.center().y);
+        let layout = DeckLayout::new(ui, rect.left() + PAD + 4.0, rect.center().y);
+        let model = self.page == Page::Viewport;
 
+        if widgets::button_at(ui, layout.back, Id::new("back_to_folder"), BACK, &style)
+            .on_hover_text("Back to the thumbnails (Esc)")
+            .clicked()
+        {
+            self.back_to_grid();
+        }
+        for (r, (label, step)) in layout.steps.into_iter().zip(STEPS) {
+            if widgets::button_at(ui, r, Id::new(("step", step)), label, &style)
+                .on_hover_text("Previous / next file (\u{2190} / \u{2192})")
+                .clicked()
+            {
+                self.step_file(step);
+            }
+        }
+        if !model {
+            return;
+        }
+        for r in layout.separators {
+            widgets::vseparator(ui, r);
+        }
         let (label_rect, label) = layout.view_label;
         ui.painter().galley(label_rect.min, label, theme::TEXT);
         let views = view_items();
@@ -964,9 +1659,6 @@ impl StlViewerApp {
         ) {
             self.set_view(VIEWS[i].1);
         }
-        for r in layout.separators {
-            widgets::vseparator(ui, r);
-        }
         let (label_rect, label) = layout.shading_label;
         ui.painter().galley(label_rect.min, label, theme::TEXT);
         let items = shading_items();
@@ -979,88 +1671,104 @@ impl StlViewerApp {
         {
             self.viewport.set_shading(ShadingMode::ALL[i]);
         }
-        let accent = ButtonStyle::accent();
         if widgets::button_at(
             ui,
             layout.color,
             Id::new("model_color"),
             MODEL_COLOR,
-            &accent,
+            &ButtonStyle::accent(),
         )
         .clicked()
         {
             self.open_color_dialog();
         }
         let mut rotate = self.viewport.auto_rotate();
-        let font = fonts::regular(12.0);
         if widgets::checkbox_at(
             ui,
             layout.rotate,
             Id::new("auto_rotate"),
             &mut rotate,
             AUTO_ROTATE,
-            &font,
+            &fonts::regular(12.0),
         ) {
             self.viewport.set_auto_rotate(rotate);
         }
-        for (r, (label, step)) in layout.steps.into_iter().zip(STEPS) {
-            if widgets::button_at(ui, r, Id::new(("step", step)), label, &style).clicked() {
-                self.step_file(step);
-            }
-        }
-        let large = self.grid.is_large();
-        let size_label = if large { SMALL_ICONS } else { LARGE_ICONS };
-        if widgets::button_at(
-            ui,
-            layout.icon_size,
-            Id::new("icon_size"),
-            size_label,
-            &style,
-        )
-        .on_hover_text("Toggle thumbnail preview size")
-        .clicked()
-        {
-            self.grid.set_large(!large);
-        }
-        let back = style.clone().disabled(!self.can_go_back());
-        if widgets::button_at(ui, layout.back, Id::new("back_to_folder"), BACK, &back)
-            .on_hover_text("Back to the folder's thumbnails")
-            .clicked()
-        {
-            self.back_to_folder();
-        }
     }
 
+    /// Message on the left; file count and the selection on the right (FastStone style).
     fn status_ui(&self, ui: &Ui, rect: Rect) {
         let painter = ui.painter();
-        painter.rect_filled(rect, 0.0, theme::VIEWER_BG);
+        painter.rect_filled(rect, 0.0, theme::SIDEBAR_BG);
         painter.hline(
             rect.x_range(),
             rect.top() + 0.5,
-            Stroke::new(1.0, theme::SPLITTER),
+            Stroke::new(1.0, theme::BORDER),
         );
-        let body = Rect::from_min_max(
-            pos2(rect.left() + 6.0, rect.top() + 1.0),
-            pos2(rect.right() - 6.0, rect.bottom()),
-        );
+        let font = fonts::regular(12.0);
+        let mut segments = Vec::new();
+        if self.folder.folder_count > 0 {
+            let n = self.folder.folder_count;
+            segments.push(format!("{n} {}", if n == 1 { "folder" } else { "folders" }));
+        }
+        if self.grid_folder.is_some() {
+            segments.push(format!(
+                "{} {} ({})",
+                self.folder.file_count,
+                if self.folder.file_count == 1 {
+                    "file"
+                } else {
+                    "files"
+                },
+                format_file_size(self.folder.total_bytes)
+            ));
+        }
+        if let Some(c) = &self.current {
+            let size = std::fs::metadata(c)
+                .map(|m| format_file_size(m.len()))
+                .unwrap_or_default();
+            segments.push(format!("{}  {size}", text::basename(c)));
+        }
+        let mut right = rect.right() - PAD;
+        for (i, seg) in segments.iter().enumerate().rev() {
+            let max_w = if i + 1 == segments.len() {
+                320.0
+            } else {
+                220.0
+            };
+            let g = widgets::elided_right(ui, seg, font.clone(), theme::TEXT, max_w);
+            let w = g.size().x;
+            let x = right - w;
+            painter.galley(
+                pos2(x, rect.center().y - g.size().y / 2.0).round(),
+                g,
+                theme::TEXT,
+            );
+            let sep_x = x - PAD - 0.5;
+            painter.vline(
+                sep_x,
+                (rect.top() + 4.0)..=(rect.bottom() - 4.0),
+                Stroke::new(1.0, theme::BORDER),
+            );
+            right = sep_x - PAD;
+        }
         let g = widgets::elided_right(
             ui,
             &self.status,
-            fonts::regular(12.0),
+            font,
             theme::TEXT,
-            body.width(),
+            (right - rect.left() - PAD).max(10.0),
         );
         painter.galley(
-            pos2(body.left(), body.center().y - g.size().y / 2.0).round(),
+            pos2(rect.left() + PAD, rect.center().y - g.size().y / 2.0).round(),
             g,
             theme::TEXT,
         );
     }
 
     fn splitter(&mut self, ui: &mut Ui, handle: Rect, main: Rect, left_min: f32, right_min: f32) {
-        ui.painter().rect_filled(handle, 0.0, theme::SPLITTER);
+        ui.painter().rect_filled(handle, 0.0, theme::SIDEBAR_BG);
         let resp = ui.interact(
-            handle.expand2(vec2(2.0, 0.0)),
+            handle.expand2(vec2(1.0, 0.0)),
             Id::new("sidebar_splitter"),
             Sense::drag(),
         );
@@ -1078,8 +1786,55 @@ impl StlViewerApp {
         }
     }
 
+    /// Esc / Backspace leave the full view; ← / → step through the files there.
+    fn global_keys(&mut self) {
+        if !self.full_view || self.error.is_some() || self.color_dialog.is_some() {
+            return;
+        }
+        let typing = self.ctx.memory(|m| m.focused().is_some());
+        if typing {
+            return;
+        }
+        let (back, prev, next) = self.ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Backspace),
+                i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::PageUp),
+                i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::PageDown),
+            )
+        });
+        if back {
+            self.back_to_grid();
+        } else if prev {
+            self.step_file(-1);
+        } else if next {
+            self.step_file(1);
+        }
+    }
+
     fn dialogs(&mut self) {
         let ctx = self.ctx.clone();
+        if let Some(paths) = &self.confirm_delete {
+            let what = match paths.as_slice() {
+                [one] => format!("\"{}\"", text::basename(one)),
+                many => crate::fileops::items(many.len()),
+            };
+            match dialogs::delete_dialog(&ctx, &what) {
+                Some(true) => {
+                    let paths = self.confirm_delete.take().unwrap_or_default();
+                    // Let go of the file (an open video keeps it locked).
+                    if self
+                        .current
+                        .as_ref()
+                        .is_some_and(|c| paths.iter().any(|p| c.starts_with(p)))
+                    {
+                        self.clear_viewer();
+                    }
+                    self.fileops.delete(&ctx, paths);
+                }
+                Some(false) => self.confirm_delete = None,
+                None => {}
+            }
+        }
         if let Some(msg) = &self.error
             && !dialogs::error_dialog(&ctx, msg)
         {
@@ -1108,11 +1863,13 @@ impl StlViewerApp {
             model_color: Some([r, g, b]),
             tree_root: Some(self.tree.root().to_path_buf()),
             last_folder: self.grid_folder.clone(),
-            show_media: self.show_media,
+            filter: Some(self.filter.key().to_string()),
             large_icons: self.grid.is_large(),
+            view: Some(self.grid.view().key().to_string()),
             sort: Some(self.grid.sort_order().key().to_string()),
             window_size,
             split: self.split,
+            tree_share: Some((self.tree_share * 1000.0).round() / 1000.0),
         }
     }
 
@@ -1139,18 +1896,25 @@ impl eframe::App for StlViewerApp {
         self.record_frame(frame);
         self.pump();
         self.run_script();
+        self.global_keys();
 
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0.0, theme::WINDOW_BG);
+        let toolbar = Rect::from_min_size(full.min, vec2(full.width(), TOOLBAR_H));
         let status_rect = Rect::from_min_max(pos2(full.left(), full.bottom() - STATUS_H), full.max);
-        let main = Rect::from_min_max(full.min, pos2(full.right(), status_rect.top()));
-        let (left_min, right_min) = (self.sidebar_min_width(ui), DeckLayout::min_width(ui));
-        // Default sidebar width next to the narrowest right panel.
-        let preferred = DEFAULT_SPLIT[0].max(left_min) + SPLITTER_W + right_min;
-        self.enforce_min_window_width(left_min + SPLITTER_W + right_min, preferred, full.size());
+        let main = Rect::from_min_max(
+            pos2(full.left(), toolbar.bottom()),
+            pos2(full.right(), status_rect.top()),
+        );
+        let (left_min, deck_min) = (self.sidebar_min_width(ui), DeckLayout::min_width(ui));
+        // The window always fits the full view's controls; the file list itself can be
+        // narrowed to GRID_MIN_W (opening the full view makes room for the controls again).
+        let preferred = DEFAULT_SPLIT[0].max(left_min) + SPLITTER_W + deck_min;
+        self.enforce_min_window_width(left_min + SPLITTER_W + deck_min, preferred, full.size());
+        let right_min = if self.full_view { deck_min } else { GRID_MIN_W };
         let sizers = *self
             .split
-            .get_or_insert([DEFAULT_SPLIT[0], DEFAULT_SPLIT[1].max(right_min)]);
+            .get_or_insert([DEFAULT_SPLIT[0], DEFAULT_SPLIT[1].max(deck_min)]);
         let avail = main.width() - SPLITTER_W;
         let sidebar_w = split_width(avail, sizers, left_min, right_min);
         let sidebar = Rect::from_min_size(main.min, vec2(sidebar_w, main.height()));
@@ -1160,7 +1924,8 @@ impl eframe::App for StlViewerApp {
         );
         let right = Rect::from_min_max(pos2(handle.right(), main.top()), main.max);
 
-        self.sidebar_ui(ui, sidebar, frame);
+        self.toolbar_ui(ui, toolbar, frame);
+        self.sidebar_ui(ui, sidebar);
         self.right_ui(ui, right);
         self.splitter(ui, handle, main, left_min, right_min);
         self.status_ui(ui, status_rect);
@@ -1198,8 +1963,6 @@ const VIEWS: [(&str, ViewPreset); 7] = [
 ];
 const STEPS: [(&str, isize); 2] = [("\u{25C0} Prev", -1), ("Next \u{25B6}", 1)];
 const MODEL_COLOR: &str = "Model Color";
-const LARGE_ICONS: &str = "Large Icons";
-const SMALL_ICONS: &str = "Small Icons";
 const BACK: &str = "\u{25C0} Back";
 const AUTO_ROTATE: &str = "Auto-Rotate";
 
@@ -1211,18 +1974,21 @@ fn shading_items() -> Vec<&'static str> {
     ShadingMode::ALL.iter().map(|m| m.label()).collect()
 }
 
-/// Geometry of the control deck's row (a left-aligned `QHBoxLayout`, spacing 20).
+/// Geometry of the full view's control row: Back, Prev, Next | View, Shading, Model Color,
+/// Auto-Rotate (the model controls only for 3D files).
+/// Narrowest the file list (thumbnail grid / details) can be dragged.
+const GRID_MIN_W: f32 = 200.0;
+
 struct DeckLayout {
+    back: Rect,
+    steps: [Rect; 2],
+    separators: [Rect; 1],
     view_label: (Rect, Arc<egui::Galley>),
     view_combo: Rect,
-    separators: [Rect; 3],
     shading_label: (Rect, Arc<egui::Galley>),
     combo: Rect,
     color: Rect,
     rotate: Rect,
-    steps: [Rect; 2],
-    icon_size: Rect,
-    back: Rect,
     /// Right edge of the last item.
     right: f32,
 }
@@ -1230,29 +1996,36 @@ struct DeckLayout {
 impl DeckLayout {
     fn new(ui: &Ui, left: f32, cy: f32) -> Self {
         let style = ButtonStyle::normal();
-        let bh = widgets::button_size(ui, "ISO", &style).y;
+        let bh = widgets::button_size(ui, "Ag", &style).y;
         let mut x = left;
         let mut place = |size: Vec2, gap: f32| {
             let r = Rect::from_min_size(pos2(x, (cy - size.y / 2.0).round()), size);
             x += size.x + gap;
             r
         };
-        let font = fonts::regular(13.0);
+        let back = place(
+            vec2(widgets::button_size(ui, BACK, &style).x, bh),
+            DECK_SPACING,
+        );
+        let steps = STEPS.map(|(label, _)| {
+            place(
+                vec2(widgets::button_size(ui, label, &style).x, bh),
+                DECK_SPACING / 2.0,
+            )
+        });
+        place(vec2(DECK_SPACING / 2.0, 0.0), 0.0);
+        let sep0 = place(vec2(widgets::SEPARATOR_W, bh), DECK_SPACING);
+        let font = fonts::regular(12.0);
         let view_text = ui
             .painter()
             .layout_no_wrap("View:".into(), font.clone(), theme::TEXT);
-        let view_w = widgets::qt_text_width(ui, "View:", &font);
-        let view_label = place(vec2(view_w, view_text.size().y), LABEL_GAP);
+        let view_label = place(view_text.size(), LABEL_GAP);
         let view_combo = place(widgets::combo_size(ui, &view_items()), DECK_SPACING);
-        let sep = vec2(widgets::SEPARATOR_W, bh);
-        let sep0 = place(sep, DECK_SPACING);
         let label = ui
             .painter()
             .layout_no_wrap("Shading:".into(), font.clone(), theme::TEXT);
-        let label_w = widgets::qt_text_width(ui, "Shading:", &font);
-        let label_rect = place(vec2(label_w, label.size().y), DECK_SPACING);
+        let label_rect = place(label.size(), LABEL_GAP);
         let combo = place(widgets::combo_size(ui, &shading_items()), DECK_SPACING);
-        let sep1 = place(sep, DECK_SPACING);
         let color = place(
             widgets::button_size(ui, MODEL_COLOR, &ButtonStyle::accent()),
             DECK_SPACING,
@@ -1261,46 +2034,28 @@ impl DeckLayout {
             widgets::checkbox_size(ui, AUTO_ROTATE, &fonts::regular(12.0)),
             DECK_SPACING,
         );
-        let sep2 = place(sep, DECK_SPACING);
-        let steps = STEPS.map(|(label, _)| {
-            place(
-                vec2(widgets::button_size(ui, label, &style).x, bh),
-                DECK_SPACING,
-            )
-        });
-        // Fixed width so the deck does not shift when the label flips.
-        let size_w = [LARGE_ICONS, SMALL_ICONS]
-            .map(|l| widgets::button_size(ui, l, &style).x)
-            .into_iter()
-            .fold(0.0, f32::max);
-        let icon_size = place(vec2(size_w, bh), DECK_SPACING);
-        let back = place(
-            vec2(widgets::button_size(ui, BACK, &style).x, bh),
-            DECK_SPACING,
-        );
         Self {
+            back,
+            steps,
+            separators: [sep0],
             view_label: (view_label, view_text),
             view_combo,
-            separators: [sep0, sep1, sep2],
             shading_label: (label_rect, label),
             combo,
             color,
+            right: rotate.right(),
             rotate,
-            steps,
-            icon_size,
-            right: back.right(),
-            back,
         }
     }
 
-    /// The deck's minimum width: border, margins and items (the right panel's minimum).
+    /// The deck's minimum width: margins and items (the right panel's minimum).
     fn min_width(ui: &Ui) -> f32 {
-        Self::new(ui, 0.0, 0.0).right + 1.0 + 2.0 * DECK_MARGIN
+        Self::new(ui, 0.0, 0.0).right + 2.0 * PAD + 4.0
     }
 }
 
-/// Sidebar width for `avail` (window width minus the handle): QSplitter shares the space in
-/// proportion to its sizer widths, honouring the right panel's minimum first and the
+/// Sidebar width for `avail` (window width minus the handle): the space is shared in
+/// proportion to the sizer widths, honouring the right panel's minimum first and the
 /// sidebar's last.
 fn split_width(avail: f32, sizers: [f32; 2], left_min: f32, right_min: f32) -> f32 {
     let total = (sizers[0] + sizers[1]).max(1.0);
@@ -1326,9 +2081,8 @@ fn startup_target(path: Option<&Path>) -> (PathBuf, Option<PathBuf>) {
     }
 }
 
-/// Blink the path edit's caret like a QLineEdit with one repaint per toggle. egui's own
-/// blink timer tends to fire slightly early and then repaints the whole window several
-/// times per toggle (about 13 frames/s while the edit is focused).
+/// Blink the path edit's caret with one repaint per toggle. egui's own blink timer tends to
+/// fire slightly early and then repaints the whole window several times per toggle.
 fn caret_blink(ui: &mut Ui, focused: bool, epoch: f64) {
     const HALF_PERIOD: f64 = 0.5;
     const LATE: f64 = 0.02;

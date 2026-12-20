@@ -91,7 +91,7 @@ struct App {
 
 impl App {
     fn new(args: Args) -> Self {
-        let viewer = if FileKind::from_path(&args.file) == FileKind::Webm {
+        let viewer = if FileKind::from_path(&args.file) == FileKind::Video {
             let mut v = VideoPlayer::new();
             v.set_muted(args.muted);
             let t = Instant::now();

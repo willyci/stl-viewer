@@ -3,7 +3,9 @@
 //!
 //! Steps are separated by `;`; arguments follow the first `:`:
 //! `select:<path>` click a tree row (ancestors are revealed first) · `expand:<path>` toggle a
-//! folder's expansion · `thumb:<name>` click a grid card · `next` · `prev` · `media:on|off` ·
+//! folder's expansion · `thumb:<name>` select a grid card · `open:<name>` open a card in the
+//! full view · `back` return to the grid · `next` · `prev` · `filter:all|models|images|videos|medical|docs` · `search:QUERY` (empty clears) · `view:large|small|details`
+//! (`media:on|off` = all / models) ·
 //! `path:<text>` type a path + Enter · `pathblur:<text>` type a path + focus loss · `up` ·
 //! `shading:<mode>` · `preset:<view>` · `rotate:on|off` · `color` open the color dialog ·
 //! `colorok:#RRGGBB` accept a color · `copypath` click the Path link · `dismiss` close the
@@ -24,9 +26,14 @@ pub enum Step {
     Select(PathBuf),
     Expand(PathBuf),
     Thumb(String),
+    Open(String),
+    Back,
     Next,
     Prev,
-    Media(bool),
+    Filter(stlv_core::FileFilter),
+    /// Type into the search box and search at once (empty: clear the search).
+    Search(String),
+    View(crate::grid::GridView),
     Path {
         text: String,
         enter: bool,
@@ -49,6 +56,12 @@ pub enum Step {
         double: bool,
     },
     Move([f32; 2]),
+    /// Right-click (`rclick`), Shift-click (`sclick`) or Ctrl-click (`cclick`).
+    Press {
+        pos: [f32; 2],
+        secondary: bool,
+        modifiers: egui::Modifiers,
+    },
     Wheel {
         pos: [f32; 2],
         lines: f32,
@@ -96,9 +109,28 @@ fn parse_step(s: &str) -> Result<Step, String> {
         "select" => Step::Select(need("a path")?.into()),
         "expand" => Step::Expand(need("a path")?.into()),
         "thumb" => Step::Thumb(need("a file name")?.into()),
+        "open" => Step::Open(need("a file name")?.into()),
+        "back" => Step::Back,
         "next" => Step::Next,
         "prev" => Step::Prev,
-        "media" => Step::Media(on_off(need("on/off")?)?),
+        "media" => Step::Filter(if on_off(need("on/off")?)? {
+            stlv_core::FileFilter::All
+        } else {
+            stlv_core::FileFilter::Models
+        }),
+        "view" => {
+            let a = need("large, small or details")?;
+            Step::View(
+                crate::grid::GridView::from_key(a).ok_or_else(|| format!("unknown view {a}"))?,
+            )
+        }
+        "filter" => {
+            let a = need("all, models, images, videos, medical or docs")?;
+            Step::Filter(
+                stlv_core::FileFilter::from_key(a).ok_or_else(|| format!("unknown filter {a}"))?,
+            )
+        }
+        "search" => Step::Search(arg.unwrap_or_default().into()),
         "path" => Step::Path {
             text: arg.unwrap_or_default().into(),
             enter: true,
@@ -139,6 +171,15 @@ fn parse_step(s: &str) -> Result<Step, String> {
             }
         }
         "move" => Step::Move(numbers(need("x,y")?, s)?),
+        "rclick" | "sclick" | "cclick" => Step::Press {
+            pos: numbers(need("x,y")?, s)?,
+            secondary: name == "rclick",
+            modifiers: match name {
+                "sclick" => egui::Modifiers::SHIFT,
+                "cclick" => egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+                _ => egui::Modifiers::NONE,
+            },
+        },
         "wheel" => {
             let [x, y, lines] = numbers(need("x,y,lines")?, s)?;
             Step::Wheel { pos: [x, y], lines }
@@ -209,7 +250,7 @@ mod tests {
                 Step::Select(r"C:\dev\a.stl".into()),
                 Step::Idle,
                 Step::Next,
-                Step::Media(false),
+                Step::Filter(stlv_core::FileFilter::Models),
                 Step::Path {
                     text: r"C:\x".into(),
                     enter: true

@@ -183,9 +183,19 @@ impl Metadata {
         self.set(Field::Bounds, format!("{w} x {h} px"));
     }
 
-    pub fn set_webm(&mut self, path: &Path, size: &str) {
-        self.media_common("Video Details", path, "WebM (Video)", size);
-        self.set(Field::Triangles, "WebM Video Stream");
+    pub fn set_video(&mut self, path: &Path, size: &str) {
+        let format = format!("{} (Video)", text::ext_upper(path));
+        self.media_common("Video Details", path, format, size);
+        self.set(Field::Triangles, "Video Stream");
+        self.set(Field::Bounds, NA);
+    }
+
+    /// Text, Word, spreadsheet or PDF; `contents` is e.g. "120 lines" or "5 pages".
+    pub fn set_document(&mut self, path: &Path, kind: &str, size: &str, contents: &str) {
+        let format = format!("{} ({kind})", text::ext_upper(path));
+        self.media_common("Document Details", path, format, size);
+        self.set_label(Field::Triangles, "Contents:");
+        self.set(Field::Triangles, contents);
         self.set(Field::Bounds, NA);
     }
 
@@ -214,7 +224,6 @@ const PATH_ELIDE_WIDTH: f32 = 160.0;
 pub struct MetaLayout {
     label_col: f32,
     rows: Vec<MetaRow>,
-    pub height: f32,
 }
 
 struct MetaRow {
@@ -277,7 +286,6 @@ impl Metadata {
             text::qt_two_columns(width - COLUMN_SPACING, label_hint, value_hint);
 
         let mut rows = Vec::with_capacity(values.len());
-        let mut height = 0.0;
         for (label, (f, (v, font))) in labels.into_iter().zip(Field::ALL.iter().zip(&values)) {
             let link = *f == Field::Path;
             let mut measure = |s: &str| widgets::qt_text_width(ui, s, font);
@@ -303,21 +311,13 @@ impl Metadata {
                 .collect();
             let value_h: f32 = lines.iter().map(|g| g.size().y).sum();
             let row_h = label.size().y.max(value_h).round();
-            if !rows.is_empty() {
-                height += ROW_SPACING;
-            }
-            height += row_h;
             rows.push(MetaRow {
                 label,
                 lines,
                 height: row_h,
             });
         }
-        MetaLayout {
-            label_col,
-            rows,
-            height,
-        }
+        MetaLayout { label_col, rows }
     }
 
     fn path_display(&self, ui: &Ui, font: &FontId) -> String {
@@ -443,9 +443,9 @@ mod tests {
         assert_eq!(m.title, "Vector Details");
         assert_eq!(m.value(Field::Format), "SVG (Vector)");
 
-        m.set_webm(Path::new("v.webm"), "2.00 MB");
+        m.set_video(Path::new("v.webm"), "2.00 MB");
         assert_eq!(m.title, "Video Details");
-        assert_eq!(m.value(Field::Triangles), "WebM Video Stream");
+        assert_eq!(m.value(Field::Triangles), "Video Stream");
         assert_eq!(m.value(Field::Bounds), "N/A");
         assert_eq!(m.value(Field::Volume), "2.00 MB");
     }

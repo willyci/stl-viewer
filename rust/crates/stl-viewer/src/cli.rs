@@ -18,7 +18,9 @@ Options:
 
 Debug options:
   --select <PATH>            select a file or folder in the browser tree at startup
-  --show-media               start with \"Show Images & Media\" checked
+  --filter <TYPE>            list all | models | images | videos | medical | docs
+                             (default: the saved choice)
+  --show-media               same as --filter all
   --shading <MODE>           smooth | flat | wireframe | points (applied after the first load)
   --preset <VIEW>            iso | top | bottom | front | back | left | right (after the first load)
   --auto-rotate              enable auto-rotate after the first load
@@ -37,7 +39,7 @@ pub struct Args {
     pub screenshot_delay_ms: u64,
     pub window_size: Option<[f32; 2]>,
     pub select: Option<PathBuf>,
-    pub show_media: bool,
+    pub filter: Option<stlv_core::FileFilter>,
     pub shading: Option<ShadingMode>,
     pub preset: Option<ViewPreset>,
     pub auto_rotate: bool,
@@ -54,7 +56,7 @@ impl Default for Args {
             screenshot_delay_ms: DEFAULT_SCREENSHOT_DELAY_MS,
             window_size: None,
             select: None,
-            show_media: false,
+            filter: None,
             shading: None,
             preset: None,
             auto_rotate: false,
@@ -114,7 +116,13 @@ where
                     Some(parse_size(&v).ok_or_else(|| format!("{flag}: expected WxH, got {v}"))?);
             }
             "--select" => out.select = Some(value(flag)?.into()),
-            "--show-media" => out.show_media = true,
+            "--show-media" => out.filter = Some(stlv_core::FileFilter::All),
+            "--filter" => {
+                let v = utf8(value(flag)?, flag)?;
+                out.filter = Some(stlv_core::FileFilter::from_key(v.trim()).ok_or_else(|| {
+                    format!("{flag}: expected all, models, images, videos, medical or docs")
+                })?);
+            }
             "--shading" => {
                 let v = utf8(value(flag)?, flag)?;
                 out.shading = Some(v.parse().map_err(|e| format!("{flag}: {e}"))?);
@@ -199,7 +207,7 @@ mod tests {
         assert_eq!(a.screenshot_delay_ms, 250);
         assert_eq!(a.window_size, Some([1024.0, 700.0]));
         assert_eq!(a.select, Some(PathBuf::from(r"C:\models\a.stl")));
-        assert!(a.show_media && a.auto_rotate && a.color_picker);
+        assert!(a.filter == Some(stlv_core::FileFilter::All) && a.auto_rotate && a.color_picker);
         assert_eq!(a.shading, Some(ShadingMode::Wireframe));
         assert_eq!(a.preset, Some(ViewPreset::Top));
         assert_eq!(a.script.as_deref(), Some("next;prev"));

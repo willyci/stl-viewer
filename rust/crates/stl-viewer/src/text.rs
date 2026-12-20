@@ -8,18 +8,16 @@ use std::path::Path;
 use stlv_core::ModelData;
 use stlv_core::format::{format_file_size, thousands, thousands_f};
 
-pub const READY: &str = "Ready. Select a file in the browser tree to preview.";
+pub const READY: &str =
+    "Ready. Pick a folder; click a thumbnail to preview it, double-click to open it.";
 pub const MODEL_LOAD_FAILED: &str = "Error loading model.";
 pub const IMAGE_LOAD_FAILED: &str = "Error: Failed to load image file.";
-pub const MEDIA_ENABLED: &str = "Image & Media files enabled in browser.";
-pub const MEDIA_FILTERED: &str = "Image & Media files filtered out.";
-pub const MEDIA_CLEARED: &str = "Active media cleared.";
 pub const LOADING_ERROR_TITLE: &str = "Loading Error";
 pub const COLOR_DIALOG_TITLE: &str = "Select Model Color";
 pub const BROWSE_DIALOG_TITLE: &str = "Select Directory to Browse";
 pub const PATH_PLACEHOLDER: &str = "Enter folder path...";
 pub const UP_TOOLTIP: &str = "Go up one folder level";
-pub const WINDOW_TITLE: &str = "STL/3MF Viewer (3MF, OBJ, STL, G-Code, images)";
+pub const WINDOW_TITLE: &str = "STL Viewer (STL, 3MF, OBJ, G-code, images, videos)";
 
 const SEP: &str = "  \u{2014}  ";
 
@@ -128,8 +126,12 @@ pub fn svg(basename: &str, w: u32, h: u32, size: &str) -> String {
     format!("SVG: {basename}{SEP}Vector{SEP}{w} \u{d7} {h} px{SEP}{size}")
 }
 
-pub fn video(basename: &str, size: &str) -> String {
-    format!("Video: {basename}{SEP}WebM{SEP}{size}")
+pub fn video(basename: &str, ext_upper: &str, size: &str) -> String {
+    format!("Video: {basename}{SEP}{ext_upper}{SEP}{size}")
+}
+
+pub fn showing(filter: &str) -> String {
+    format!("Showing: {filter}")
 }
 
 pub fn video_failed(err: &str) -> String {
@@ -464,8 +466,8 @@ mod tests {
             "SVG: l.svg  \u{2014}  Vector  \u{2014}  200 \u{d7} 100 px  \u{2014}  766 Bytes"
         );
         assert_eq!(
-            video("v.webm", "1.00 MB"),
-            "Video: v.webm  \u{2014}  WebM  \u{2014}  1.00 MB"
+            video("v.webm", "WEBM", "1.00 MB"),
+            "Video: v.webm  \u{2014}  WEBM  \u{2014}  1.00 MB"
         );
         assert_eq!(load_error("boom"), "Failed to load the 3D model:\nboom");
         assert_eq!(parsing("a.stl"), "Parsing a.stl ...");

@@ -7,11 +7,13 @@ mod marker;
 mod prepared;
 mod thumbnail;
 mod viewport;
+mod volume;
 
 pub use camera::{Camera, ViewPreset};
 pub use prepared::PreparedModel;
 pub use thumbnail::{SnapshotOptions, THUMBNAIL_SIZE, ThumbnailRenderer};
 pub use viewport::Viewport3D;
+pub use volume::{PreparedVolume, VolumeInfo, VolumeMode, VolumePreset, VolumeView};
 
 /// Optional device features the renderer benefits from, if `adapter` offers them
 /// (`TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES` enables VTK's 8x MSAA instead of 4x).

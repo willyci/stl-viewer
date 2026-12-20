@@ -1,7 +1,14 @@
-//! STL / 3MF / OBJ / G-code parsers (port of parsers.py).
+//! STL / 3MF / OBJ / G-code parsers (port of parsers.py), plus PLY, glTF / GLB, COLLADA,
+//! FBX and DXF readers.
 
+mod build;
+mod dae;
+mod dxf;
+mod fbx;
 mod gcode;
+mod gltf;
 mod obj;
+mod ply;
 mod stl;
 mod threemf;
 
@@ -10,8 +17,13 @@ use std::time::Instant;
 
 use crate::model::ModelData;
 
+pub use dae::{parse_dae, parse_dae_bytes};
+pub use dxf::{parse_dxf, parse_dxf_bytes};
+pub use fbx::{parse_fbx, parse_fbx_bytes};
 pub use gcode::{parse_gcode, parse_gcode_bytes};
+pub use gltf::{parse_gltf, parse_gltf_bytes};
 pub use obj::{parse_obj, parse_obj_bytes};
+pub use ply::{parse_ply, parse_ply_bytes};
 pub use stl::{parse_stl, parse_stl_bytes};
 pub use threemf::{parse_3mf, parse_3mf_bytes};
 
@@ -61,6 +73,11 @@ pub fn load_model(path: &Path) -> Result<ModelData, LoadError> {
         ".3mf" => parse_3mf(path)?,
         ".obj" => parse_obj(path)?,
         ".gcode" | ".gco" => parse_gcode(path)?,
+        ".ply" => parse_ply(path)?,
+        ".gltf" | ".glb" => parse_gltf(path)?,
+        ".dae" => parse_dae(path)?,
+        ".fbx" => parse_fbx(path)?,
+        ".dxf" => parse_dxf(path)?,
         _ => return Err(LoadError::Unsupported(ext)),
     };
     model.load_time_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -144,7 +161,7 @@ mod tests {
     #[test]
     fn unsupported_extensions() {
         let msg = |p: &str| load_model(Path::new(p)).unwrap_err().to_string();
-        assert_eq!(msg("model.PLY"), "Unsupported file format: .ply");
+        assert_eq!(msg("model.STEP"), "Unsupported file format: .step");
         assert_eq!(msg("noext"), "Unsupported file format: ");
         assert_eq!(msg(".stl"), "Unsupported file format: ");
         assert_eq!(msg("trailing."), "Unsupported file format: .");

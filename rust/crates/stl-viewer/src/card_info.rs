@@ -105,6 +105,71 @@ impl InfoCache {
     }
 }
 
+/// Pixel sizes of image files for the cards' info strips, read in request order on one
+/// background thread (only the header is read, so every request is served).
+pub struct DimsReader {
+    dims: HashMap<PathBuf, Option<(u32, u32)>>,
+    tx: Sender<(PathBuf, FileKind)>,
+    rx: Receiver<(PathBuf, Option<(u32, u32)>)>,
+}
+
+impl DimsReader {
+    pub fn new(ctx: &egui::Context) -> Self {
+        let (tx, job_rx) = channel::<(PathBuf, FileKind)>();
+        let (done_tx, rx) = channel();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("card-dims".into())
+            .spawn(move || {
+                while let Ok((path, kind)) = job_rx.recv() {
+                    let dims = image_dims(&path, kind);
+                    if done_tx.send((path, dims)).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+        if let Err(e) = spawned {
+            log::error!("cannot start card dims thread: {e}");
+        }
+        Self {
+            dims: HashMap::new(),
+            tx,
+            rx,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.dims.clear();
+    }
+
+    /// The image's size, requesting it the first time; `None` while being read or unknown.
+    pub fn get(&mut self, path: &Path, kind: FileKind) -> Option<(u32, u32)> {
+        while let Ok((p, d)) = self.rx.try_recv() {
+            if let Some(slot) = self.dims.get_mut(&p) {
+                *slot = d;
+            }
+        }
+        if !self.dims.contains_key(path) && self.tx.send((path.to_path_buf(), kind)).is_ok() {
+            self.dims.insert(path.to_path_buf(), None);
+        }
+        self.dims.get(path).copied().flatten()
+    }
+}
+
+fn image_dims(path: &Path, kind: FileKind) -> Option<(u32, u32)> {
+    match kind {
+        FileKind::Image if stlv_media::Special::of(path).is_some() => {
+            stlv_media::special_dimensions(path).and_then(Result::ok)
+        }
+        FileKind::Image | FileKind::Gif => image::image_dimensions(path).ok(),
+        FileKind::Svg => stlv_media::svg_size(path)
+            .ok()
+            .map(|(w, h)| (w.round() as u32, h.round() as u32)),
+        _ => None,
+    }
+}
+
 /// Read dimensions and counts. Meshes over the preview limit are not parsed.
 pub fn read_details(path: &Path, kind: FileKind, size: u64) -> Details {
     let mut d = Details::default();
@@ -131,6 +196,23 @@ pub fn read_details(path: &Path, kind: FileKind, size: u64) -> Details {
                 Err(e) => d.error = Some(e.to_string()),
             }
         }
+        // DICOM / NIfTI / VTI: modality, volume size, data type...
+        FileKind::Image
+            if stlv_media::Special::of(path).is_some_and(|s| s != stlv_media::Special::Wic) =>
+        {
+            match stlv_media::medical_details(path) {
+                Some(Ok(rows)) => d.rows.extend(rows),
+                Some(Err(e)) => d.error = Some(e),
+                None => {}
+            }
+        }
+        FileKind::Image if stlv_media::Special::of(path).is_some() => {
+            match stlv_media::special_dimensions(path) {
+                Some(Ok((w, h))) => d.rows.push(("Dimensions", format!("{w} \u{d7} {h} px"))),
+                Some(Err(e)) => d.error = Some(e),
+                None => {}
+            }
+        }
         FileKind::Image | FileKind::Gif => match image::image_dimensions(path) {
             Ok((w, h)) => d.rows.push(("Dimensions", format!("{w} \u{d7} {h} px"))),
             Err(e) => d.error = Some(e.to_string()),
@@ -154,10 +236,19 @@ pub fn kind_label(kind: FileKind) -> &'static str {
         FileKind::ThreeMf => "3MF model",
         FileKind::Obj => "Wavefront OBJ mesh",
         FileKind::Gcode => "G-code toolpath",
+        FileKind::Ply => "PLY mesh",
+        FileKind::Gltf => "glTF model",
+        FileKind::Dae => "COLLADA model",
+        FileKind::Fbx => "FBX model",
+        FileKind::Dxf => "DXF drawing / mesh",
         FileKind::Image => "Image",
         FileKind::Gif => "GIF image",
         FileKind::Svg => "SVG vector image",
-        FileKind::Webm => "WebM video",
+        FileKind::Video => "Video",
+        FileKind::Text => "Text file",
+        FileKind::Word => "Word document",
+        FileKind::Sheet => "Spreadsheet",
+        FileKind::Pdf => "PDF document",
         FileKind::Other => "File",
     }
 }
@@ -182,7 +273,7 @@ pub fn missing_preview_reason(
     error: Option<&str>,
     generating: bool,
 ) -> String {
-    if kind == FileKind::Webm {
+    if kind == FileKind::Video {
         return "No preview for video files".into();
     }
     if kind.is_mesh() && size > MAX_RENDER_FILE_SIZE {
@@ -267,7 +358,7 @@ mod tests {
             missing_preview_reason(FileKind::Obj, 10, None, false),
             "No preview available"
         );
-        assert!(missing_preview_reason(FileKind::Webm, 10, None, false).contains("video"));
+        assert!(missing_preview_reason(FileKind::Video, 10, None, false).contains("video"));
     }
 
     #[test]

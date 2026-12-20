@@ -9,8 +9,9 @@ pub mod model;
 pub mod palette;
 mod par;
 pub mod parsers;
+pub mod volume;
 pub mod xml;
 
-pub use files::FileKind;
+pub use files::{FileFilter, FileKind};
 pub use model::ModelData;
 pub use parsers::{LoadError, load_model};

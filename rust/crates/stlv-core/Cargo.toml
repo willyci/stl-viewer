@@ -8,3 +8,6 @@ rust-version.workspace = true
 [dependencies]
 zip.workspace = true
 roxmltree.workspace = true
+base64 = "0.23.1"
+serde_json = "1.0.157"
+miniz_oxide = "0.8"

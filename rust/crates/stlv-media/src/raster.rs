@@ -149,6 +149,15 @@ pub(crate) fn premultiply(img: image::DynamicImage) -> Pixels {
 
 /// Image size from the file header without decoding pixels.
 pub(crate) fn probe(path: &Path) -> Result<(u32, u32), String> {
+    if let Some(dims) = crate::special_dimensions(path) {
+        return dims.and_then(|(w, h)| {
+            if w == 0 || h == 0 {
+                Err("Image has zero size.".into())
+            } else {
+                Ok((w, h))
+            }
+        });
+    }
     let reader = image::ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
@@ -188,6 +197,9 @@ impl<R: Seek> Seek for CancellableRead<R> {
 /// Decode `path`; `None` when `cancel` was set before it finished.
 pub(crate) fn decode(path: &Path, cancel: &Arc<AtomicBool>) -> Option<Result<Pixels, String>> {
     let decoded = (|| {
+        if let Some(decoded) = crate::special_decode(path) {
+            return decoded;
+        }
         let file = File::open(path).map_err(|e| e.to_string())?;
         let mut reader = image::ImageReader::new(BufReader::new(CancellableRead {
             inner: file,

@@ -29,6 +29,12 @@ const READY_FIT: (u32, u32) = (2 * THUMB_DISPLAY_SIZE.0, 2 * THUMB_DISPLAY_SIZE.
 /// SVG cards: 2x the Python card's fixed 90x80 `QSvgWidget`.
 const SVG_FIT: (u32, u32) = (180, 160);
 const MAX_WORKERS: usize = 8;
+/// Video thumbnails show the frame this far in (or a third of the way into shorter videos).
+pub const VIDEO_THUMB_AT: Duration = Duration::from_secs(10);
+/// Videos decoded at once: each decoder has threads and frame pools of its own.
+const VIDEO_DECODES: u64 = 2;
+/// Size cached video frames are stored at (room for large icons on HiDPI screens).
+const VIDEO_STORE_FIT: (u32, u32) = (440, 384);
 /// Parsed meshes waiting for the render thread.
 const RENDER_QUEUE_LEN: usize = 2;
 /// Cap on the summed file size of meshes being parsed or waiting to render, across all jobs.
@@ -94,6 +100,8 @@ struct Shared {
     parse_budget: Budget,
     /// Decoded sizes of images being decoded.
     decode_budget: Budget,
+    /// Videos being decoded (one unit each).
+    video_budget: Budget,
     max_render_bytes: u64,
     large_file_bytes: u64,
 }
@@ -178,6 +186,7 @@ impl ThumbnailService {
                 events: tx,
                 parse_budget: Budget::new(limits.parse_bytes),
                 decode_budget: Budget::new(limits.decode_bytes),
+                video_budget: Budget::new(VIDEO_DECODES),
                 max_render_bytes: limits.max_render_bytes,
                 large_file_bytes: limits.large_file_bytes,
             }),
@@ -376,6 +385,8 @@ enum Task {
     Svg(PathBuf),
     /// Uncached mesh: parsed by a worker, rendered on the render thread.
     Mesh(PathBuf, FileStamp),
+    /// Uncached video: a frame is decoded by a worker and cached.
+    Video(PathBuf, FileStamp),
 }
 
 struct Parsed<'a> {
@@ -396,6 +407,19 @@ fn run_folder(ctx: &JobCtx, files: Vec<PathBuf>) {
         let task = match FileKind::from_path(&path) {
             FileKind::Image | FileKind::Gif => Task::Raster(path),
             FileKind::Svg => Task::Svg(path),
+            FileKind::Video => {
+                let Ok(meta) = fs::metadata(&path) else {
+                    continue;
+                };
+                let stamp = FileStamp::of(&meta);
+                if ctx.shared.cache.is_valid_for(&path, stamp) {
+                    Task::Cached(path)
+                } else if meta.is_file() {
+                    Task::Video(path, stamp)
+                } else {
+                    continue;
+                }
+            }
             kind if kind.is_mesh() => {
                 let Ok(meta) = fs::metadata(&path) else {
                     continue;
@@ -421,6 +445,8 @@ fn run_folder(ctx: &JobCtx, files: Vec<PathBuf>) {
     tasks.sort_by_key(|task| match task {
         Task::Mesh(_, stamp) if stamp.size > large => (2, stamp.size),
         Task::Mesh(..) => (1, 0),
+        // After the quick image decodes, before meshes waiting for the render thread.
+        Task::Video(..) => (0, 1),
         _ => (0, 0),
     });
     let total = tasks.iter().filter(|t| matches!(t, Task::Mesh(..))).count();
@@ -521,6 +547,15 @@ fn worker_loop<'a>(
                 guarded(|| decode_raster(path, &ctx.shared.decode_budget, &ctx.cancel)),
             ),
             Task::Svg(path) => (path, guarded(|| rasterize_svg(path))),
+            Task::Video(path, stamp) => {
+                let Some(_permit) = ctx.shared.video_budget.acquire(1, &ctx.cancel) else {
+                    return;
+                };
+                (
+                    path,
+                    guarded(|| video_thumb(&ctx.shared.cache, path, *stamp)),
+                )
+            }
             Task::Mesh(path, stamp) => {
                 let Some(meshes) = meshes else { continue };
                 let Some(permit) = ctx.shared.parse_budget.acquire(stamp.size, &ctx.cancel) else {
@@ -760,6 +795,14 @@ fn decode_cached(cache: &ThumbnailCache, path: &Path) -> Result<RgbaImage, Strin
 /// Static image or the first frame of a GIF, format sniffed from the content. Its decoded
 /// size (from the header) is taken from `budget` until the image has been shrunk.
 fn decode_raster(path: &Path, budget: &Budget, cancel: &AtomicBool) -> Result<RgbaImage, String> {
+    // HEIC / AVIF (WIC) and DICOM: sized from the header, decoded whole.
+    if let Some(dims) = stlv_media::special_dimensions(path) {
+        let (w, h) = dims?;
+        let bytes = u64::from(w) * u64::from(h) * 4;
+        let _permit = budget.acquire(bytes, cancel).ok_or("cancelled")?;
+        let image = stlv_media::special_decode(path).ok_or("unsupported image")??;
+        return Ok(fit_within(image, READY_FIT));
+    }
     let decoder = image::ImageReader::open(path)
         .and_then(|r| r.with_guessed_format())
         .map_err(|e| e.to_string())?
@@ -773,6 +816,20 @@ fn decode_raster(path: &Path, budget: &Budget, cancel: &AtomicBool) -> Result<Rg
     let _permit = budget.acquire(bytes, cancel).ok_or("cancelled")?;
     let image = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     Ok(fit_within(image, READY_FIT))
+}
+
+/// Decode a frame [`VIDEO_THUMB_AT`] into the video and cache it like a rendered mesh.
+fn video_thumb(cache: &ThumbnailCache, path: &Path, stamp: FileStamp) -> Result<RgbaImage, String> {
+    let frame = stlv_media::video_frame(path, VIDEO_THUMB_AT)?;
+    let stored = fit_within(DynamicImage::ImageRgba8(frame), VIDEO_STORE_FIT);
+    match encode_png(&stored) {
+        // `put_stamped` logs its own errors; the card gets its image either way.
+        Ok(png) => {
+            let _ = cache.put_stamped(path, stamp, &png);
+        }
+        Err(e) => log::warn!("cannot encode thumbnail for {}: {e}", path.display()),
+    }
+    Ok(fit_within(DynamicImage::ImageRgba8(stored), READY_FIT))
 }
 
 fn rasterize_svg(path: &Path) -> Result<RgbaImage, String> {

@@ -56,6 +56,13 @@ pub fn install(ctx: &egui::Context) {
         defs.font_data.insert(key.to_string(), data);
         Some(key.to_string())
     };
+    let mono_defaults = defs
+        .families
+        .get(&FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
+    // The document viewer's text font (box-drawing characters for .nfo art included).
+    let mono = add("consolas", "consola.ttf");
     let regular = add("segoe-ui", "segoeui.ttf");
     let bold = add("segoe-ui-bold", "segoeuib.ttf");
     let fallbacks: Vec<String> = [
@@ -78,5 +85,11 @@ pub fn install(ctx: &egui::Context) {
         .insert(FontFamily::Proportional, family(regular));
     defs.families
         .insert(FontFamily::Name(BOLD_FAMILY.into()), family(bold_primary));
+    let mono_family: Vec<String> = mono
+        .into_iter()
+        .chain(mono_defaults)
+        .chain(fallbacks.iter().cloned())
+        .collect();
+    defs.families.insert(FontFamily::Monospace, mono_family);
     ctx.set_fonts(defs);
 }

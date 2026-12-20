@@ -1,4 +1,7 @@
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 
 use egui::{
     Align, Align2, Button, Color32, CornerRadius, FontFamily, FontId, Layout, Rect, RichText,
@@ -14,6 +17,76 @@ use crate::mf::{Cmd, Engine};
 use crate::{BOLD_FAMILY, Waker, color, texture_side_limit};
 
 const BAR_HEIGHT: f32 = 50.0;
+/// Seek-bar hover previews fit in this box (points).
+const PREVIEW_MAX: (u32, u32) = (176, 120);
+
+/// Frames for the seek-bar hover preview, made on a background thread.
+struct Strip {
+    rx: Receiver<(f64, f64, egui::ColorImage)>,
+    /// `(seconds, texture)` in time order.
+    frames: Vec<(f64, TextureHandle)>,
+    /// Seconds between frames, once the first one arrives.
+    every: Option<f64>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Strip {
+    fn spawn(path: &Path, waker: Waker) -> Self {
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let path = path.to_path_buf();
+        let spawned = std::thread::Builder::new()
+            .name("stlv-video-strip".into())
+            .spawn(move || {
+                // Retina-sharp: twice the display size.
+                let max = (PREVIEW_MAX.0 * 2, PREVIEW_MAX.1 * 2);
+                let result = crate::video_thumb::video_strip(&path, max, &stop, |t, every, img| {
+                    let size = [img.width() as usize, img.height() as usize];
+                    let image = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                    let sent = tx.send((t, every, image)).is_ok();
+                    waker.wake();
+                    sent
+                });
+                if let Err(e) = result {
+                    log::debug!("no seek previews for {}: {e}", path.display());
+                }
+            });
+        if let Err(e) = spawned {
+            log::warn!("cannot start video preview thread: {e}");
+        }
+        Self {
+            rx,
+            frames: Vec::new(),
+            every: None,
+            cancel,
+        }
+    }
+
+    fn pump(&mut self, ctx: &egui::Context) {
+        while let Ok((t, every, image)) = self.rx.try_recv() {
+            self.every = Some(every);
+            let tex = ctx.load_texture(
+                format!("stlv-video-strip-{t}"),
+                image,
+                TextureOptions::LINEAR,
+            );
+            self.frames.push((t, tex));
+        }
+    }
+
+    /// The frame for `t` seconds: the last one at or before it.
+    fn at(&self, t: f64) -> Option<&TextureHandle> {
+        let i = self.frames.partition_point(|(ft, _)| *ft <= t + 1e-6);
+        self.frames.get(i.checked_sub(1)?).map(|(_, tex)| tex)
+    }
+}
+
+impl Drop for Strip {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
 
 /// Expected effect of commands the engine thread has not applied yet, so the API and the
 /// buttons reflect a click immediately.
@@ -80,6 +153,7 @@ pub struct VideoPlayer {
     last_output: Option<[u32; 2]>,
     pending: Pending,
     waker: Waker,
+    strip: Option<Strip>,
 }
 
 impl VideoPlayer {
@@ -92,6 +166,7 @@ impl VideoPlayer {
         self.stop();
         let engine = Engine::open(path, self.muted, self.waker.clone())?;
         self.engine = Some(engine);
+        self.strip = Some(Strip::spawn(path, self.waker.clone()));
         Ok(())
     }
 
@@ -105,6 +180,7 @@ impl VideoPlayer {
         self.drag_ms = None;
         self.last_output = None;
         self.pending = Pending::default();
+        self.strip = None;
     }
 
     pub fn is_open(&self) -> bool {
@@ -271,10 +347,13 @@ impl VideoPlayer {
             );
         }
 
-        self.control_bar(ui, bar_rect, snap);
+        if let Some(strip) = &mut self.strip {
+            strip.pump(&ctx);
+        }
+        self.control_bar(ui, bar_rect, snap, video_rect);
     }
 
-    fn control_bar(&mut self, ui: &mut egui::Ui, bar: Rect, snap: Snapshot) {
+    fn control_bar(&mut self, ui: &mut egui::Ui, bar: Rect, snap: Snapshot, video: Rect) {
         let painter = ui.painter_at(bar);
         painter.rect_filled(bar, 0.0, color(SIDEBAR_BG));
         painter.hline(
@@ -328,6 +407,16 @@ impl VideoPlayer {
                 .show_value(false)
                 .trailing_fill(true);
             let resp = ui.add_enabled(enabled && dur_ms > 0.0, slider);
+            if dur_ms > 0.0
+                && let Some(p) = resp.hover_pos()
+            {
+                // egui's slider keeps the handle's radius free at both ends of the rail.
+                let rail = resp.rect.x_range().shrink(resp.rect.height() / 2.5);
+                let f = ((p.x - rail.min) / rail.span().max(1.0)).clamp(0.0, 1.0);
+                let t = f64::from(f) * dur_ms / 1000.0;
+                let x = rail.min + f * rail.span();
+                self.paint_seek_preview(ui, t, x, bar, video);
+            }
             if resp.dragged() || resp.drag_started() {
                 if self.drag_ms != Some(value) {
                     self.drag_ms = Some(value);
@@ -340,6 +429,55 @@ impl VideoPlayer {
                 self.drag_ms = None;
             }
         });
+    }
+}
+
+impl VideoPlayer {
+    /// The frame near `t` seconds and the time, in a box above the seek bar at `x`.
+    fn paint_seek_preview(&self, ui: &egui::Ui, t: f64, x: f32, bar: Rect, video: Rect) {
+        let tex = self.strip.as_ref().and_then(|s| s.at(t));
+        let label_h = 18.0;
+        let pad = 3.0;
+        let img = tex.map_or(egui::Vec2::ZERO, |tex| {
+            let s = tex.size_vec2();
+            let k = (PREVIEW_MAX.0 as f32 / s.x)
+                .min(PREVIEW_MAX.1 as f32 / s.y)
+                .min((video.height() - 2.0 * pad - label_h - 6.0).max(20.0) / s.y);
+            s * k
+        });
+        let w = img.x.max(54.0) + 2.0 * pad;
+        let h = img.y + label_h + 2.0 * pad;
+        let left = (x - w / 2.0).clamp(
+            video.left() + 2.0,
+            (video.right() - w - 2.0).max(video.left()),
+        );
+        let frame = Rect::from_min_size(pos2(left, bar.top() - h - 4.0), vec2(w, h));
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::new("stlv-video-seek-preview"),
+        ));
+        painter.rect(
+            frame,
+            CornerRadius::same(4),
+            Color32::from_black_alpha(220),
+            Stroke::new(1.0, Color32::from_white_alpha(60)),
+            egui::StrokeKind::Inside,
+        );
+        if let Some(tex) = tex {
+            let r = Rect::from_center_size(
+                pos2(frame.center().x, frame.top() + pad + img.y / 2.0),
+                img,
+            );
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            painter.image(tex.id(), r, uv, Color32::WHITE);
+        }
+        painter.text(
+            pos2(frame.center().x, frame.bottom() - pad - label_h / 2.0),
+            Align2::CENTER_CENTER,
+            format_mmss((t * 1000.0) as u64),
+            FontId::proportional(12.0),
+            Color32::WHITE,
+        );
     }
 }
 

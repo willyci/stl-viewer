@@ -7,8 +7,32 @@ volume, and slice through it before you send it to the slicer.
 **[⬇ Download STLViewer.exe](https://github.com/willyci/stl-viewer/releases/latest/download/STLViewer.exe)** (Windows 10/11, 64-bit; no install needed), or see
 [all releases](https://github.com/willyci/stl-viewer/releases).
 
-- **3D models**: STL (ASCII and binary), 3MF (multi-part and multi-color), OBJ and G-code.
-- **Images and media**: JPEG, PNG, BMP, TIFF, GIF, SVG and WebM video, in the same browser.
+- **3D models**: STL (ASCII and binary), 3MF (multi-part and multi-color), OBJ, G-code, PLY,
+  glTF / GLB, COLLADA (`.dae`), FBX (binary) and DXF. Scene formats (glTF, DAE, FBX) keep their
+  part layout and are turned Z-up in millimeters; DXF shows 3D faces and meshes, or the lines of a
+  2D drawing (ACIS solids cannot be read).
+- **Images and videos**: JPEG, PNG, WebP, HEIC / HEIF, AVIF, BMP, TIFF, GIF and SVG images,
+  and WebM, MP4, MOV,
+  M4V, WMV, AVI and MKV videos, in the same browser.
+- **Medical images**: DICOM (`.dcm`, with the file's window / level; multi-frame files show
+  the middle frame), NIfTI (`.nii`, `.nii.gz`) and VTK image data (`.vti`) volumes (the middle
+  slice), plus TIFF, JPEG, BMP and GIF, with a "Medical images" entry in the Show dropdown. Tooltips list the
+  modality, size, frames / volume dimensions and encoding (never patient data).
+- **Medical scans in 2D and 3D**: NIfTI, VTI and DICOM files open as a volume in the preview and the
+  full view (a DICOM slice brings in every slice of its series from the same folder). A "2D | 3D" toggle
+  switches between browsing the slices (slider or mouse wheel, adjustable black / white window) and GPU
+  volume rendering (Volume, MIP and Surface modes, CT presets in Hounsfield units; drag to rotate).
+- **Documents (read-only)**: text and code files (`.txt`, `.log`, `.nfo`, `.md`, `.csv`, `.json`,
+  `.xml`, `.html`, `.js`, `.py`, `.rs`, `.ini`, …) with line numbers (`.nfo` / `.diz` art in the
+  DOS code page); Word documents (`.docx`, `.doc`, `.odt`) as formatted text with headings, lists
+  and tables; spreadsheets (`.xlsx`, `.xls`, `.xlsm`, `.xlsb`, `.ods`) as a grid with sheet tabs;
+  and PDF pages (rendered in pure Rust). Nothing can be edited. A "Documents" entry in the Show
+  dropdown lists them.
+- **Familiar layout**: like an image browser (FastStone Image Viewer): folder tree with a live
+  preview underneath, thumbnails (large or small) or a Details list on the right, and a "Show"
+  dropdown to list all files, 3D models only, images only or videos only.
+- **Video thumbnails**: each video's card shows the frame at 10 seconds (cached like model
+  previews).
 - **Portable, no install**: one `STLViewer.exe` with no runtime, DLLs or installer. Copy it
   anywhere, including a USB stick, and run it.
 - **Thumbnail cache**: previews are rendered once and stored in a small SQLite database, so a
@@ -46,8 +70,10 @@ The slider on the right cuts the model from the top or the bottom to look inside
    in a `cache` folder beside the exe (see [Settings and portable mode](#settings-and-portable-mode)).
 3. Run it, or drag a folder or file onto it, or from a terminal: `STLViewer C:\path\to\models`.
 
-Pick a folder in the file browser to see its thumbnails, then click a thumbnail (or a file in
-the tree) to open it. Tick **Show Images & Media** to include pictures and videos.
+Pick a folder in the tree (or double-click a folder card) to see its thumbnails. Click a
+thumbnail to preview it under the tree; double-click it (or press Enter) to open it full size,
+and press Esc or **◀ Back** to return to the thumbnails. Use **Show** to list all files, 3D
+models, images, videos, medical images or documents.
 
 ## About this version
 
@@ -91,8 +117,9 @@ because GNU ld mis-links those import libraries (the exe crashes before `main`).
 STLViewer [PATH] [--cache-db FILE]
 ```
 
-`PATH` is a folder to browse or a file to open (its folder becomes the tree root); without it the
-tree starts at `C:\` like the original. `STLViewer --help` lists the debug options (`--select`,
+`PATH` is a folder to browse or a file to select (the tree is rooted one level above its
+folder); without it the app reopens the last folder. `--filter all|models|images|videos|medical|docs` picks
+the file types shown. `STLViewer --help` lists the debug options (`--select`,
 `--shading`, `--preset`, `--screenshot`, `--script`, …) used for automated verification.
 
 The GPU defaults to the power-saving adapter, as Windows does for the original app; set
@@ -105,14 +132,24 @@ The GPU defaults to the power-saving adapter, as Windows does for the original a
 | Orbit / pan / zoom | left drag / middle drag (or Shift+left) / wheel or right drag |
 | Roll | Ctrl+left drag |
 | Camera presets | "View:" dropdown (Isometric, Top, Front, Right, Back, Left, Bottom); pick again to reset |
-| Step through files | tree arrow keys, or ◀ Prev / Next ▶ |
-| Bigger folder previews | Large Icons / Small Icons (doubles the thumbnail size) |
-| Return to the folder grid | ◀ Back, after opening a file from its thumbnail |
-| Sort the folder grid | "Sort by" dropdown: name, size or date, each in both directions |
+| Preview a file | click its thumbnail (or move with the arrow keys, Home / End, Page Up / Down) |
+| Open full size | double-click the thumbnail or press Enter; a folder card opens that folder |
+| Step through files | ◀ Prev / Next ▶, or ← / → in the full view |
+| Return to the thumbnails | ◀ Back, Esc or Backspace |
+| Search | type in the search box at the top: finds files by name in the current folder and all its subfolders (several words must all appear; `*` and `?` are wildcards, e.g. `*.3mf`); the Show filter applies; Esc or ✕ clears it |
+| Choose file types | "Show" dropdown: all files, 3D models, images, videos, medical images (DICOM, NIfTI, VTI, TIFF, JPEG, BMP, GIF) or documents (text, Word, spreadsheets, PDF) |
+| Thumbnails or a list | Large Icons / Small Icons / Details dropdown; in Details, click a column header (Name, Date modified, Size) to sort, again to reverse |
+| Sort the thumbnails | "Sort" dropdown: name, size or date, each in both directions (folders first) |
+| Resize the panes | drag the bars between the tree, the preview and the thumbnails |
 | File details | hover a thumbnail: type, size, date, dimensions, counts, and why a preview is missing |
-| Cross-section | drag the Z slider handles at the right of the 3D view to cut from the top or bottom; double-click it to reset |
+| Cross-section | drag the Z slider handles at the right of the 3D view (the preview or the full view) to cut from the top or bottom; double-click it to reset |
+| Document | scroll with the wheel or the scroll bars; spreadsheets: sheet tabs at the bottom; PDF: Ctrl+wheel zooms |
+| Medical scan (DICOM / NIfTI / VTI) | "2D | 3D" toggle at the top right; in 2D drag the slice slider or scroll the wheel over the image; the full view adds the window (2D) or Render / Preset / window / opacity (3D) panel at the top left |
+| Select several files | Ctrl+click adds or removes one, Shift+click (or Shift+arrows) selects a range, Ctrl+A selects all |
+| File operations | right-click a file (or the selection) for Duplicate, Copy, Paste and Delete; Ctrl+C / Ctrl+V / Delete work too. Copy and Paste use the Windows clipboard, so files go to and from Explorer; Delete asks first and moves to the Recycle Bin |
+| Video seek preview | hover the video progress bar: a frame preview and its time (one frame every 30 s; a tenth of the length for videos under 5 minutes) |
 | Image zoom / pan | wheel (anchored at the cursor) / left drag |
-| Copy a file's path | click the Path value in the details panel |
+| Copy a file's path | click the Path value in the details pane (shown under the tree in the full view) |
 
 ## Thumbnail cache
 
@@ -125,8 +162,8 @@ Windows' own `winsqlite3.dll`.
 ## Settings and portable mode
 
 The app remembers the model color, the browser's root and the last folder shown (reopened
-at startup when no `PATH` is given), "Show Images & Media", Large Icons, the sort order,
-the window size and the sidebar width. They are saved to `settings.json` next to the
+at startup when no `PATH` is given), the "Show" file types, the Large Icons / Small Icons / Details view, the sort order,
+the window size, the sidebar width and the tree / preview split. They are saved to `settings.json` next to the
 thumbnail cache, so with `portable.txt` beside the exe both live in `<exe dir>\cache\`
 and the whole app can run from a USB stick.
 
@@ -137,7 +174,7 @@ and the whole app can run from a USB stick.
 | `stlv-core` | `ModelData`, the STL/3MF/OBJ/G-code parsers, vertex dedup and VTK-equivalent split normals (`vtkPolyDataNormals`), file kinds, formatting, palette. No GUI dependencies. |
 | `stlv-render` | wgpu renderer reproducing the VTK look (lights, material, gradient, grid, 8× MSAA): the interactive `Viewport3D` egui widget and a thread-safe off-screen `ThumbnailRenderer`. |
 | `stlv-thumbs` | The thumbnail cache and `ThumbnailService`, which parses, renders and decodes thumbnails on background threads for the folder grid and the pre-cache. |
-| `stlv-media` | `ImageViewer` (tiled mipmapped rasters, streamed GIFs, re-rasterized SVG) and `VideoPlayer` (WebM through Media Foundation's `IMFMediaEngine`). |
+| `stlv-media` | `ImageViewer` (tiled mipmapped rasters, streamed GIFs, re-rasterized SVG) and `VideoPlayer` (WebM, MP4 and more through Media Foundation's `IMFMediaEngine`). |
 | `stl-viewer` | The app (`STLViewer.exe`): layout, theme, file tree, details panel, grid, dialogs, flows. |
 
 Threading: parsing and mesh preparation run on worker threads and stale results are discarded by
@@ -162,8 +199,15 @@ Deliberate fixes and changes; everything else aims to match the original.
   and hostile files (zip bombs, deep nesting, component cycles) are rejected or bounded.
 - A binary STL whose header happens to start with `solid … facet` is recognised by its exact size.
 - G-code accepts `G00`/`G01` as well as `G0`/`G1`.
-- **Prev / Next** step through the files visible in the tree (the original also visited hidden
-  media and could get stuck on them).
+- **Layout**: a light, image-browser style window (FastStone Image Viewer) instead of the dark
+  sidebar: the tree lists folders only, files are browsed as thumbnails (subfolders as folder
+  cards), a click previews a file under the tree and a double-click opens it full size. The
+  "Show Images & Media" checkbox became the "Show" dropdown.
+- **More formats**: WebP, HEIC / HEIF and AVIF images (HEIC and AVIF decode through Windows:
+  they need the free "HEIF Image Extensions" / "AV1 Video Extension" from the Microsoft Store),
+  DICOM, NIfTI and VTI medical images, and MP4, MOV, M4V, WMV, AVI and MKV videos (whatever Media
+  Foundation can play) besides WebM.
+- **Prev / Next** step through the thumbnails in their current sort order.
 - Image zoom is anchored at the mouse cursor; SVGs are re-rendered so they stay sharp at any zoom.
 - The ground grid is centred under the model (the original centred it on the world origin, so
   models placed away from 0,0 sat off the grid).
@@ -173,4 +217,4 @@ Deliberate fixes and changes; everything else aims to match the original.
   10 MB); files over 10 MB render after the smaller ones so they never hold up the folder.
 - Opening a model saves its thumbnail to the cache if it has none, so files the grid skips
   (over 100 MB) get a preview once they have been opened.
-- The Error and Color dialogs are in-app dark dialogs rather than native Qt dialogs.
+- The Error and Color dialogs are in-app dialogs rather than native Qt dialogs.

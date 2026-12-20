@@ -104,7 +104,8 @@ fn sheet(args: &[String]) -> Result<(), String> {
             }
         }
     };
-    let files = stlv_core::files::list_supported_files(&dir, true).map_err(|e| e.to_string())?;
+    let files = stlv_core::files::list_supported_files(&dir, stlv_core::files::FileFilter::All)
+        .map_err(|e| e.to_string())?;
     let started = Instant::now();
     let mut svc = ThumbnailService::new(cache, renderer, || {});
     svc.start_folder(files.clone());

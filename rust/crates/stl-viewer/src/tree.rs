@@ -1,8 +1,9 @@
 //! Lazy file-system tree (Python: `QFileSystemModel` + `QTreeView` with the root hidden).
 //!
 //! Shows the children of the root directory; folders expand lazily. Entries are all
-//! non-hidden folders plus files that pass the filter (meshes always, media only when
-//! "Show Images & Media" is on), folders first, each group in Qt's natural,
+//! non-hidden folders plus, unless the tree is folders-only (the app's FastStone-style
+//! layout lists files in the thumbnail grid instead), files that pass the filter (meshes
+//! always, media only when `show_media` is on); folders first, each group in Qt's natural,
 //! case-insensitive order ([`collate`](crate::collate)).
 
 use std::collections::{HashMap, HashSet};
@@ -51,14 +52,14 @@ fn norm_key(p: &Path) -> String {
 /// Qt (no `QDir::Hidden` filter) leaves out items with the Hidden attribute only; the
 /// System attribute alone does not hide anything.
 #[cfg(windows)]
-fn is_hidden(meta: &std::fs::Metadata) -> bool {
+pub fn is_hidden(meta: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
     meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
 }
 
 #[cfg(not(windows))]
-fn is_hidden(_meta: &std::fs::Metadata) -> bool {
+pub fn is_hidden(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
@@ -100,28 +101,6 @@ pub fn read_listing(dir: &Path) -> io::Result<Vec<Arc<Entry>>> {
     Ok(out)
 }
 
-/// Files of `dir` that the tree shows (Prev / Next navigate among these), in
-/// `stlv_core::files::sort_key` order.
-pub fn visible_files(dir: &Path, show_media: bool) -> Vec<PathBuf> {
-    let Ok(listing) = read_listing(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = listing
-        .iter()
-        .filter(|e| !e.is_dir && e.visible(show_media))
-        .map(|e| e.path.clone())
-        .collect();
-    files.sort_by_cached_key(|p| stlv_core::files::sort_key(p));
-    files
-}
-
-/// The neighbour of `current` in `files` (`step` = -1 or +1), without wrap-around.
-pub fn step_file(files: &[PathBuf], current: &Path, step: isize) -> Option<PathBuf> {
-    let idx = files.iter().position(|p| same_path(p, current))?;
-    let target = idx.checked_add_signed(step)?;
-    files.get(target).cloned()
-}
-
 #[derive(Clone)]
 pub struct Row {
     pub entry: Arc<Entry>,
@@ -156,6 +135,7 @@ pub struct FileTree {
     expanded: HashSet<PathBuf>,
     selected: Option<PathBuf>,
     show_media: bool,
+    folders_only: bool,
     rows: Vec<Row>,
     rows_dirty: bool,
     scroll_to_selected: bool,
@@ -170,11 +150,13 @@ pub struct FileTree {
     watch_dirty: bool,
 }
 
-pub const ROW_H: f32 = 33.0;
-const INDENT: f32 = 30.0;
-const TREE_PAD: f32 = 5.0;
+pub const ROW_H: f32 = 22.0;
+const INDENT: f32 = 18.0;
+const TREE_PAD: f32 = 2.0;
 /// Offset of the 16 px icon inside an item.
-const ICON_X: f32 = 9.0;
+const ICON_X: f32 = 2.0;
+/// Start of the name inside an item.
+const TEXT_X: f32 = 24.0;
 /// Emoji font size whose folder glyph is about 16 px wide, like the shell's folder icon.
 const FOLDER_EMOJI_SIZE: f32 = 15.0;
 /// `QApplication::keyboardInputInterval`: keystrokes closer than this extend a type-ahead.
@@ -189,6 +171,7 @@ impl FileTree {
             expanded: HashSet::new(),
             selected: None,
             show_media,
+            folders_only: false,
             rows: Vec::new(),
             rows_dirty: true,
             scroll_to_selected: false,
@@ -237,13 +220,30 @@ impl FileTree {
         self.rows_dirty = true;
     }
 
-    pub fn set_show_media(&mut self, show: bool) {
-        if self.show_media != show {
-            self.show_media = show;
+    /// List folders only (files are browsed in the thumbnail grid).
+    pub fn set_folders_only(&mut self, on: bool) {
+        if self.folders_only != on {
+            self.folders_only = on;
             self.rows_dirty = true;
         }
     }
 
+    fn shows(&self, e: &Entry) -> bool {
+        if self.folders_only {
+            e.is_dir
+        } else {
+            e.visible(self.show_media)
+        }
+    }
+
+    /// Whether a folder may have children to expand into (unknown until listed: yes).
+    fn may_have_children(&self, dir: &Path) -> bool {
+        self.listings
+            .get(dir)
+            .is_none_or(|l| l.entries.iter().any(|e| self.shows(e)))
+    }
+
+    #[cfg(test)]
     pub fn clear_selection(&mut self) {
         self.selected = None;
     }
@@ -375,12 +375,7 @@ impl FileTree {
 
     fn push_children(&self, dir: &Path, depth: usize, pending: &mut Vec<(Arc<Entry>, usize)>) {
         if let Some(listing) = self.listings.get(dir) {
-            for e in listing
-                .entries
-                .iter()
-                .rev()
-                .filter(|e| e.visible(self.show_media))
-            {
+            for e in listing.entries.iter().rev().filter(|e| self.shows(e)) {
                 pending.push((e.clone(), depth));
             }
         }
@@ -392,7 +387,7 @@ impl FileTree {
         let painter = ui.painter();
         painter.rect(
             rect,
-            CornerRadius::same(6),
+            CornerRadius::ZERO,
             theme::PANEL_BG,
             egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
             egui::StrokeKind::Inside,
@@ -627,35 +622,19 @@ impl FileTree {
         let item_rect = Rect::from_min_max(pos2(item_left, r.top()), r.max);
         let painter = ui.painter();
         if selected {
-            // The Windows 11 style paints the selected row's branch area too, with its small
-            // accent-blue selection mark; the stylesheet adds the cyan bar on the item.
-            let branch =
-                Rect::from_min_max(pos2(r.left() + 1.5, r.top()), pos2(item_left, r.bottom()));
-            if branch.width() > 0.0 {
-                painter.rect_filled(
-                    branch,
-                    CornerRadius {
-                        nw: 4,
-                        sw: 4,
-                        ne: 0,
-                        se: 0,
-                    },
-                    theme::TREE_SELECTED_BG,
-                );
-                let mark =
-                    Rect::from_center_size(pos2(r.left() + 4.0, r.center().y), vec2(2.0, 15.0));
-                painter.rect_filled(mark, CornerRadius::same(1), theme::WIN_ACCENT);
-            }
-            painter.rect_filled(item_rect, CornerRadius::same(4), theme::TREE_SELECTED_BG);
-            let bar = Rect::from_min_size(item_rect.min, vec2(3.0, item_rect.height()));
-            painter.rect_filled(bar, CornerRadius::same(1), theme::ACCENT);
+            painter.rect_filled(r, CornerRadius::ZERO, theme::TREE_SELECTED_BG);
         } else if hovered {
-            painter.rect_filled(item_rect, CornerRadius::same(4), theme::TREE_HOVER_BG);
+            painter.rect_filled(r, CornerRadius::ZERO, theme::TREE_HOVER_BG);
+        }
+        if entry.is_dir && (row.expanded || self.may_have_children(&entry.path)) {
+            paint_chevron(
+                ui,
+                pos2(item_left - INDENT / 2.0, r.center().y),
+                row.expanded,
+            );
         }
 
-        // 16 px icon 9 px into the item (the selected item's border pushes it 3 px right).
-        let shift = if selected { 3.0 } else { 0.0 };
-        let icon_c = pos2(item_left + shift + ICON_X + 8.0, r.center().y);
+        let icon_c = pos2(item_left + ICON_X + 8.0, r.center().y);
         if entry.is_dir {
             emoji::paint(
                 ui,
@@ -670,20 +649,14 @@ impl FileTree {
                 icon_c,
                 egui::Align2::CENTER_CENTER,
                 glyph,
-                fonts::regular(14.0),
+                fonts::regular(13.0),
                 tint,
             );
         }
 
-        let (font, color) = if selected {
-            (fonts::bold(13.0), theme::ACCENT)
-        } else if hovered {
-            (fonts::regular(13.0), theme::TEXT_STRONG)
-        } else {
-            (fonts::regular(13.0), theme::TEXT_BRIGHT)
-        };
-        let text_x = item_left + shift + 31.0;
-        let g = widgets::elided_right(ui, &entry.name, font, color, r.right() - text_x - 6.0);
+        let (font, color) = (fonts::regular(12.0), theme::TEXT_BRIGHT);
+        let text_x = item_rect.left() + TEXT_X;
+        let g = widgets::elided_right(ui, &entry.name, font, color, r.right() - text_x - 4.0);
         let pos = pos2(text_x, r.center().y - g.size().y / 2.0);
         ui.painter().galley(pos.round(), g, color);
 
@@ -702,6 +675,28 @@ impl FileTree {
         }
         None
     }
+}
+
+/// The expand / collapse arrow in a folder's branch cell.
+fn paint_chevron(ui: &Ui, c: egui::Pos2, expanded: bool) {
+    let pts = if expanded {
+        vec![
+            c + vec2(-3.5, -1.5),
+            c + vec2(3.5, -1.5),
+            c + vec2(0.0, 2.5),
+        ]
+    } else {
+        vec![
+            c + vec2(-1.5, -3.5),
+            c + vec2(2.5, 0.0),
+            c + vec2(-1.5, 3.5),
+        ]
+    };
+    ui.painter().add(egui::Shape::convex_polygon(
+        pts,
+        theme::TEXT_MUTED,
+        egui::Stroke::NONE,
+    ));
 }
 
 /// `path` relative to `root`, comparing components case-insensitively.
@@ -800,30 +795,6 @@ mod tests {
         // Paths outside the root are still selectable, just not revealed.
         t.select_and_reveal(Path::new(r"Z:\elsewhere\x.stl"));
         assert_eq!(t.selected(), Some(Path::new(r"Z:\elsewhere\x.stl")));
-    }
-
-    #[test]
-    fn prev_next_resolution() {
-        let d = fixture();
-        let files = visible_files(d.path(), false);
-        let names: Vec<_> = files
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, vec!["b.STL", "C.gcode", "d.obj"]);
-        let with_media = visible_files(d.path(), true);
-        assert_eq!(with_media.len(), 5);
-
-        let cur = d.path().join("C.gcode");
-        assert_eq!(step_file(&files, &cur, 1), Some(d.path().join("d.obj")));
-        assert_eq!(step_file(&files, &cur, -1), Some(d.path().join("b.STL")));
-        assert_eq!(step_file(&files, &d.path().join("d.obj"), 1), None);
-        assert_eq!(step_file(&files, &d.path().join("b.stl"), -1), None);
-        assert_eq!(
-            step_file(&files, &d.path().join("B.STL"), 1),
-            Some(d.path().join("C.gcode"))
-        );
-        assert_eq!(step_file(&files, &d.path().join("missing.stl"), 1), None);
     }
 
     #[test]

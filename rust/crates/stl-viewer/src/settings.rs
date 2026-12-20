@@ -18,14 +18,19 @@ pub struct Settings {
     pub tree_root: Option<PathBuf>,
     /// Folder last shown in the thumbnail grid; reopened at startup.
     pub last_folder: Option<PathBuf>,
-    pub show_media: bool,
+    /// [`stlv_core::FileFilter::key`] of the "Show" dropdown.
+    pub filter: Option<String>,
     pub large_icons: bool,
+    /// [`crate::grid::GridView::key`]; overrides `large_icons` when set.
+    pub view: Option<String>,
     /// [`crate::grid::SortOrder::key`].
     pub sort: Option<String>,
     /// Inner window size in points.
     pub window_size: Option<[f32; 2]>,
     /// Sidebar / right panel sizer widths.
     pub split: Option<[f32; 2]>,
+    /// Share of the sidebar's height given to the folder tree (the preview gets the rest).
+    pub tree_share: Option<f32>,
 }
 
 /// `settings.json` beside the cache database in use (`None` for an in-memory cache).
@@ -131,18 +136,20 @@ mod tests {
             model_color: Some([255, 128, 0]),
             tree_root: Some(d.path().to_path_buf()),
             last_folder: Some(d.path().join("models")),
-            show_media: true,
+            filter: Some("images".into()),
             large_icons: true,
+            view: Some("details".into()),
             sort: Some("size_desc".into()),
             window_size: Some([1500.0, 900.0]),
             split: Some([300.0, 1100.0]),
+            tree_share: Some(0.4),
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(Some(&path)), s);
         // Unknown or missing fields are tolerated (older/newer versions).
-        std::fs::write(&path, br#"{"show_media": true, "future_field": 1}"#).unwrap();
+        std::fs::write(&path, br#"{"large_icons": true, "future_field": 1}"#).unwrap();
         let loaded = Settings::load(Some(&path));
-        assert!(loaded.show_media && loaded.model_color.is_none());
+        assert!(loaded.large_icons && loaded.model_color.is_none());
         std::fs::write(&path, b"not json").unwrap();
         assert_eq!(Settings::load(Some(&path)), Settings::default());
     }
@@ -171,7 +178,7 @@ mod tests {
         assert_eq!(Settings::load(Some(&path)), s);
         // Throttled: a second change right away waits for flush.
         let s2 = Settings {
-            show_media: true,
+            filter: Some("models".into()),
             ..s
         };
         p.update(s2.clone());
