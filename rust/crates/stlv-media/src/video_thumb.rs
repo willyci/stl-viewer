@@ -40,11 +40,15 @@ pub fn video_frame(path: &Path, at: Duration) -> Result<RgbaImage, String> {
     })
 }
 
+/// Most seek-bar preview frames for one video (about 20 MB of small frames).
+pub const MAX_STRIP_FRAMES: f64 = 200.0;
+
 /// Seconds between seek-bar preview frames: 30, or a tenth of videos under 5 minutes (at
-/// least 1 s), so short clips get previews too.
+/// least 1 s), so short clips get previews too. Videos over 100 minutes space them
+/// further apart so there are never more than [`MAX_STRIP_FRAMES`].
 pub fn strip_interval(duration: f64) -> f64 {
     if duration >= 300.0 {
-        30.0
+        (duration / MAX_STRIP_FRAMES).max(30.0)
     } else {
         (duration / 10.0).max(1.0)
     }
@@ -337,4 +341,20 @@ unsafe fn copy_frame(
         }
     };
     copied.map(|()| out)
+}
+
+#[cfg(test)]
+mod strip_tests {
+    use super::*;
+
+    #[test]
+    fn strip_interval_caps_frame_count() {
+        assert_eq!(strip_interval(11.0), 1.1);
+        assert_eq!(strip_interval(600.0), 30.0);
+        assert_eq!(strip_interval(2.0 * 3600.0), 36.0);
+        assert_eq!(strip_interval(10.0 * 3600.0), 180.0);
+        for d in [1.0, 299.0, 300.0, 6000.0, 7200.0, 36_000.0, 360_000.0] {
+            assert!((d / strip_interval(d)).ceil() <= MAX_STRIP_FRAMES, "{d}");
+        }
+    }
 }

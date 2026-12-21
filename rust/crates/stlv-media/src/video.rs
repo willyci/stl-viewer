@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 
 use egui::{
-    Align, Align2, Button, Color32, CornerRadius, FontFamily, FontId, Layout, Rect, RichText,
-    Sense, Slider, Stroke, TextureHandle, TextureOptions, UiBuilder, pos2, vec2,
+    Align, Align2, Button, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, Shape,
+    Slider, Stroke, TextureHandle, TextureOptions, UiBuilder, pos2, vec2,
 };
 use stlv_core::format::format_mmss;
 use stlv_core::palette::{
@@ -14,7 +14,7 @@ use stlv_core::palette::{
 };
 
 use crate::mf::{Cmd, Engine};
-use crate::{BOLD_FAMILY, Waker, color, texture_side_limit};
+use crate::{Waker, color, texture_side_limit};
 
 const BAR_HEIGHT: f32 = 50.0;
 /// Seek-bar hover previews fit in this box (points).
@@ -137,23 +137,41 @@ impl Snapshot {
     }
 }
 
-/// WebM playback with Play/Pause, seek slider, time label and Mute (app.py page 2).
+/// Video playback with a play/pause icon, seek slider, time label, and a speaker icon
+/// (mute) with a small volume slider.
 ///
 /// Decoding and audio run in Windows Media Foundation on a dedicated thread; frames are
-/// copied into an egui texture. The mute state persists across `open` calls (Python kept
-/// one `QAudioOutput`).
-#[derive(Default)]
+/// copied into an egui texture. Mute and volume persist across `open` calls.
 pub struct VideoPlayer {
     engine: Option<Engine>,
     texture: Option<TextureHandle>,
     frames_shown: u64,
     muted: bool,
+    /// Audio volume, 0 to 1.
+    volume: f32,
     /// Slider value (ms) while the user drags it.
     drag_ms: Option<f64>,
     last_output: Option<[u32; 2]>,
     pending: Pending,
     waker: Waker,
     strip: Option<Strip>,
+}
+
+impl Default for VideoPlayer {
+    fn default() -> Self {
+        Self {
+            engine: None,
+            texture: None,
+            frames_shown: 0,
+            muted: false,
+            volume: 1.0,
+            drag_ms: None,
+            last_output: None,
+            pending: Pending::default(),
+            waker: Waker::default(),
+            strip: None,
+        }
+    }
 }
 
 impl VideoPlayer {
@@ -164,7 +182,7 @@ impl VideoPlayer {
     /// Open and immediately start playing `path`.
     pub fn open(&mut self, path: &Path) -> Result<(), String> {
         self.stop();
-        let engine = Engine::open(path, self.muted, self.waker.clone())?;
+        let engine = Engine::open(path, self.muted, f64::from(self.volume), self.waker.clone())?;
         self.engine = Some(engine);
         self.strip = Some(Strip::spawn(path, self.waker.clone()));
         Ok(())
@@ -255,6 +273,19 @@ impl VideoPlayer {
 
     pub fn is_muted(&self) -> bool {
         self.muted
+    }
+
+    /// Set the audio volume (0 to 1); raising it above 0 also unmutes.
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = volume.clamp(0.0, 1.0);
+        self.send(Cmd::SetVolume(f64::from(self.volume)));
+        if self.muted && self.volume > 0.0 {
+            self.set_muted(false);
+        }
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.volume
     }
 
     /// Native video size (display aspect), once known.
@@ -374,23 +405,65 @@ impl VideoPlayer {
         ui.spacing_mut().item_spacing.x = 15.0;
         let enabled = self.engine.is_some();
         let button_h = 30.0f32.min(inner.height());
-        let font = button_font(ui.ctx());
 
-        let play_text = if snap.playing() { "Pause" } else { "Play" };
-        let play_button =
-            Button::new(RichText::new(play_text).font(font.clone())).min_size(vec2(80.0, button_h));
-        if ui.add_enabled(enabled, play_button).clicked() {
+        let playing = snap.playing();
+        let play = ui
+            .add_enabled(
+                enabled,
+                Button::new("").min_size(vec2(button_h + 8.0, button_h)),
+            )
+            .on_hover_text(if playing { "Pause" } else { "Play" });
+        paint_play_icon(&ui, play.rect, playing, icon_color(&play, enabled));
+        if play.clicked() {
             self.toggle_playback();
         }
 
         let dur_ms = snap.duration.map_or(0.0, |d| (d * 1000.0).floor());
         let pos_ms = (snap.position * 1000.0).clamp(0.0, dur_ms);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let mute_text = if self.muted { "Unmute" } else { "Mute" };
-            let mute_button =
-                Button::new(RichText::new(mute_text).font(font)).min_size(vec2(70.0, button_h));
-            if ui.add_enabled(enabled, mute_button).clicked() {
-                self.set_muted(!self.muted);
+            // Volume: a small slider, then (to its left) the speaker icon that mutes.
+            let silent = self.muted || self.volume <= 0.0;
+            let mut vol = if self.muted { 0.0 } else { self.volume };
+            ui.spacing_mut().slider_width = VOLUME_SLIDER_W;
+            let vol_resp = ui
+                .add_enabled(
+                    enabled,
+                    Slider::new(&mut vol, 0.0..=1.0)
+                        .show_value(false)
+                        .trailing_fill(true),
+                )
+                .on_hover_text(format!("Volume {:.0}%", vol * 100.0));
+            if vol_resp.changed() {
+                self.set_volume(vol);
+            }
+            if vol_resp.hovered() && enabled {
+                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                if scroll != 0.0 {
+                    self.set_volume(vol + scroll / 500.0);
+                }
+            }
+            ui.add_space(-9.0);
+            let speaker = ui
+                .add_enabled(
+                    enabled,
+                    Button::new("").frame(false).min_size(vec2(26.0, button_h)),
+                )
+                .on_hover_text(if silent { "Unmute" } else { "Mute" });
+            paint_speaker_icon(
+                ui,
+                speaker.rect,
+                if silent { 0.0 } else { self.volume },
+                icon_color(&speaker, enabled),
+            );
+            if speaker.clicked() {
+                if self.muted {
+                    self.set_muted(false);
+                    if self.volume <= 0.0 {
+                        self.set_volume(0.5);
+                    }
+                } else {
+                    self.set_muted(true);
+                }
             }
             let shown_pos = self.drag_ms.unwrap_or(pos_ms);
             let time = format!(
@@ -508,18 +581,84 @@ fn aspect_fit(area: Rect, aspect: f32) -> Rect {
     Rect::from_center_size(area.center(), vec2(w, h))
 }
 
-/// styles.py buttons: bold 12 px (the app's bold family when registered).
-fn button_font(ctx: &egui::Context) -> FontId {
-    let bold = FontFamily::Name(BOLD_FAMILY.into());
-    let has_bold = ctx.fonts(|f| f.definitions().families.contains_key(&bold));
-    FontId::new(
-        12.0,
-        if has_bold {
-            bold
-        } else {
-            FontFamily::Proportional
-        },
-    )
+/// Width of the volume slider next to the speaker icon.
+const VOLUME_SLIDER_W: f32 = 70.0;
+
+fn icon_color(resp: &egui::Response, enabled: bool) -> Color32 {
+    if !enabled {
+        color(TEXT_MUTED)
+    } else if resp.hovered() {
+        color(TEXT_STRONG)
+    } else {
+        color(TEXT_BRIGHT)
+    }
+}
+
+/// A play triangle, or two pause bars, centered in `rect`.
+fn paint_play_icon(ui: &egui::Ui, rect: Rect, playing: bool, c: Color32) {
+    let p = ui.painter();
+    let s = (rect.height() * 0.42).min(13.0);
+    let ctr = rect.center();
+    if playing {
+        let (w, gap) = (s * 0.32, s * 0.28);
+        for dx in [-(gap / 2.0 + w), gap / 2.0] {
+            let r = Rect::from_min_size(pos2(ctr.x + dx, ctr.y - s / 2.0), vec2(w, s));
+            p.rect_filled(r, CornerRadius::same(1), c);
+        }
+    } else {
+        // Optical centering: shift right a little.
+        let x = ctr.x - s * 0.38;
+        p.add(Shape::convex_polygon(
+            vec![
+                pos2(x, ctr.y - s / 2.0),
+                pos2(x + s * 0.9, ctr.y),
+                pos2(x, ctr.y + s / 2.0),
+            ],
+            c,
+            Stroke::NONE,
+        ));
+    }
+}
+
+/// A speaker with 0-2 sound waves by volume, or a cross when silent.
+fn paint_speaker_icon(ui: &egui::Ui, rect: Rect, volume: f32, c: Color32) {
+    let p = ui.painter();
+    let s = (rect.height() * 0.5).min(14.0);
+    let ctr = rect.center();
+    let left = ctr.x - s * 0.75;
+    let (h, bh) = (s / 2.0, s * 0.22);
+    p.add(Shape::convex_polygon(
+        vec![
+            pos2(left, ctr.y - bh),
+            pos2(left + s * 0.3, ctr.y - bh),
+            pos2(left + s * 0.7, ctr.y - h),
+            pos2(left + s * 0.7, ctr.y + h),
+            pos2(left + s * 0.3, ctr.y + bh),
+            pos2(left, ctr.y + bh),
+        ],
+        c,
+        Stroke::NONE,
+    ));
+    let stroke = Stroke::new(1.4, c);
+    let wx = left + s * 0.85;
+    if volume <= 0.0 {
+        let (a, b) = (wx + s * 0.1, wx + s * 0.55);
+        let d = s * 0.22;
+        p.line_segment([pos2(a, ctr.y - d), pos2(b, ctr.y + d)], stroke);
+        p.line_segment([pos2(a, ctr.y + d), pos2(b, ctr.y - d)], stroke);
+        return;
+    }
+    let waves = if volume > 0.5 { 2 } else { 1 };
+    for i in 0..waves {
+        let r = s * (0.3 + 0.3 * i as f32);
+        let pts: Vec<_> = (0..=10)
+            .map(|k| {
+                let a = (-50.0 + 10.0 * k as f32).to_radians();
+                pos2(wx - s * 0.15 + r * a.cos(), ctr.y + r * a.sin())
+            })
+            .collect();
+        p.add(Shape::line(pts, stroke));
+    }
 }
 
 /// styles.py `QPushButton` look for the control bar, plus an accent slider.

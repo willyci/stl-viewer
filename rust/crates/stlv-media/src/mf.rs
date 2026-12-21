@@ -40,6 +40,8 @@ pub(crate) enum Cmd {
     Pause,
     Seek(f64),
     SetMuted(bool),
+    /// Audio volume, 0 to 1.
+    SetVolume(f64),
     /// Pixel size the UI displays the video at (frames are scaled to this, up to native).
     OutputSize([u32; 2]),
     Shutdown,
@@ -91,7 +93,7 @@ pub(crate) struct Engine {
 
 impl Engine {
     /// Start playback of `path` and wait until its metadata is loaded (or it failed).
-    pub fn open(path: &Path, muted: bool, waker: Waker) -> Result<Self, String> {
+    pub fn open(path: &Path, muted: bool, volume: f64, waker: Waker) -> Result<Self, String> {
         check_container(path)?;
         let (tx, rx) = crossbeam_channel::unbounded();
         let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
@@ -103,6 +105,7 @@ impl Engine {
         let ctx = ThreadCtx {
             path: path.to_path_buf(),
             muted,
+            volume,
             tx: tx.clone(),
             rx,
             status: status.clone(),
@@ -202,6 +205,7 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
 struct ThreadCtx {
     path: PathBuf,
     muted: bool,
+    volume: f64,
     tx: Sender<Input>,
     rx: Receiver<Input>,
     status: Arc<Mutex<Status>>,
@@ -328,6 +332,7 @@ impl Player {
                 return Err(e);
             }
             let _ = player.engine.SetMuted(ctx.muted);
+            let _ = player.engine.SetVolume(ctx.volume);
             if let Err(e) = player.engine.Play() {
                 player.shutdown();
                 return Err(err("Cannot start playback", e));
@@ -400,6 +405,9 @@ impl Player {
                 Cmd::SetMuted(m) => {
                     let _ = self.engine.SetMuted(m);
                     lock(&ctx.status).muted = m;
+                }
+                Cmd::SetVolume(v) => {
+                    let _ = self.engine.SetVolume(v.clamp(0.0, 1.0));
                 }
                 Cmd::OutputSize(size) => {
                     if self.requested != Some(size) {
