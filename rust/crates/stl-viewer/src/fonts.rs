@@ -43,6 +43,22 @@ fn load(name: &str) -> Option<Arc<FontData>> {
     }
 }
 
+/// A large font mapped into memory rather than read: only the pages for glyphs actually
+/// drawn get loaded, so the big CJK fonts cost almost nothing until such text appears.
+fn map(name: &str) -> Option<Arc<FontData>> {
+    let path = fonts_dir().join(name);
+    let file = std::fs::File::open(&path)
+        .map_err(|e| log::warn!("font {} unavailable: {e}", path.display()))
+        .ok()?;
+    // SAFETY: Windows system fonts are not modified while in use (the font cache keeps
+    // them open), so the mapping stays valid; it lives for the rest of the process.
+    let mapped = unsafe { memmap2::Mmap::map(&file) }
+        .map_err(|e| log::warn!("font {} not mapped: {e}", path.display()))
+        .ok()?;
+    let bytes: &'static [u8] = Box::leak(Box::new(mapped));
+    Some(Arc::new(FontData::from_static(bytes)))
+}
+
 pub fn install(ctx: &egui::Context) {
     let mut defs = FontDefinitions::default();
     let egui_defaults = defs
@@ -56,6 +72,15 @@ pub fn install(ctx: &egui::Context) {
         defs.font_data.insert(key.to_string(), data);
         Some(key.to_string())
     };
+    let mut cjk = Vec::new();
+    for (key, file) in [
+        ("microsoft-yahei", "msyh.ttc"),
+        ("malgun-gothic", "malgun.ttf"),
+    ] {
+        if let Some(data) = map(file) {
+            cjk.push((key.to_string(), data));
+        }
+    }
     let mono_defaults = defs
         .families
         .get(&FontFamily::Monospace)
@@ -71,7 +96,12 @@ pub fn install(ctx: &egui::Context) {
     ]
     .into_iter()
     .flatten()
+    // Chinese / Japanese and Korean text (file names, documents, subtitles).
+    .chain(cjk.iter().map(|(k, _)| k.clone()))
     .collect();
+    for (key, data) in cjk {
+        defs.font_data.insert(key, data);
+    }
 
     let family = |primary: Option<String>| -> Vec<String> {
         primary

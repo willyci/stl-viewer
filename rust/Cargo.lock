@@ -3822,6 +3822,7 @@ dependencies = [
  "env_logger",
  "image",
  "log",
+ "memmap2",
  "resvg",
  "rfd",
  "serde",

@@ -1,6 +1,7 @@
 //! Media viewers for the right-hand viewport: zoomable image / animated GIF / SVG viewer
 //! and a WebM video player (Windows Media Foundation).
 
+mod audio_fx;
 pub mod docs;
 mod formats;
 mod gif_anim;
@@ -14,11 +15,13 @@ mod video_thumb;
 mod view;
 mod volume;
 
+pub use audio_fx::Channels;
 pub use formats::{
     Special, is_volume_format, load_volume, medical_details, special_decode, special_dimensions,
     volume_key,
 };
 pub use image_view::{ImageInfo, ImageViewer};
+pub use mf::SubTrack;
 pub use svg_load::{rasterize_svg_fit, svg_size};
 pub use video::VideoPlayer;
 pub use video_thumb::video_frame;

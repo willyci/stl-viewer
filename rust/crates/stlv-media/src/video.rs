@@ -1,11 +1,11 @@
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 
 use egui::{
     Align, Align2, Button, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, Shape,
-    Slider, Stroke, TextureHandle, TextureOptions, UiBuilder, pos2, vec2,
+    Slider, Stroke, TextureHandle, TextureOptions, UiBuilder, Vec2, pos2, vec2,
 };
 use stlv_core::format::format_mmss;
 use stlv_core::palette::{
@@ -13,7 +13,8 @@ use stlv_core::palette::{
     SIDEBAR_BG, TEXT_BRIGHT, TEXT_MUTED, TEXT_STRONG,
 };
 
-use crate::mf::{Cmd, Engine};
+use crate::audio_fx::Channels;
+use crate::mf::{Cmd, Engine, SubTrack};
 use crate::{Waker, color, texture_side_limit};
 
 const BAR_HEIGHT: f32 = 50.0;
@@ -155,6 +156,28 @@ pub struct VideoPlayer {
     pending: Pending,
     waker: Waker,
     strip: Option<Strip>,
+    /// Indicator shown briefly over the video after a click or wheel step, and when.
+    flash: Option<(Flash, f64)>,
+    /// Show small videos at their own size rather than enlarged to fit the window (videos
+    /// larger than the window are always fitted).
+    original_size: bool,
+    /// Audio channel mode, shared with the engine's audio effect.
+    channels: Arc<AtomicU8>,
+    /// Show subtitles when a video has them (off after the user hides them).
+    subtitles_on: bool,
+}
+
+/// What the on-video indicator shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Flash {
+    /// Jumped back this many seconds.
+    Back(f64),
+    /// Jumped forward this many seconds.
+    Forward(f64),
+    Play,
+    Pause,
+    /// Volume, 0 to 1 (0 also when muted).
+    Volume(f32),
 }
 
 impl Default for VideoPlayer {
@@ -170,6 +193,10 @@ impl Default for VideoPlayer {
             pending: Pending::default(),
             waker: Waker::default(),
             strip: None,
+            flash: None,
+            original_size: false,
+            channels: Arc::new(AtomicU8::new(Channels::Both.to_u8())),
+            subtitles_on: true,
         }
     }
 }
@@ -182,7 +209,14 @@ impl VideoPlayer {
     /// Open and immediately start playing `path`.
     pub fn open(&mut self, path: &Path) -> Result<(), String> {
         self.stop();
-        let engine = Engine::open(path, self.muted, f64::from(self.volume), self.waker.clone())?;
+        let engine = Engine::open(
+            path,
+            self.muted,
+            f64::from(self.volume),
+            self.channels.clone(),
+            self.subtitles_on,
+            self.waker.clone(),
+        )?;
         self.engine = Some(engine);
         self.strip = Some(Strip::spawn(path, self.waker.clone()));
         Ok(())
@@ -275,6 +309,51 @@ impl VideoPlayer {
         self.muted
     }
 
+    /// Play both channels, or the left or right channel on both speakers. Takes effect at
+    /// once and carries over to the next video.
+    pub fn set_channels(&mut self, channels: Channels) {
+        self.channels.store(channels.to_u8(), Ordering::Relaxed);
+    }
+
+    pub fn channels(&self) -> Channels {
+        Channels::from_u8(self.channels.load(Ordering::Relaxed))
+    }
+
+    /// Subtitle tracks of the open video (in the file, or `.srt` / `.vtt` files beside it).
+    pub fn subtitle_tracks(&self) -> Vec<SubTrack> {
+        self.engine
+            .as_ref()
+            .map(|e| e.status().sub_tracks.clone())
+            .unwrap_or_default()
+    }
+
+    /// The subtitle track shown, if any.
+    pub fn selected_subtitle(&self) -> Option<u32> {
+        self.engine.as_ref().and_then(|e| e.status().sub_selected)
+    }
+
+    /// Show a subtitle track, or hide subtitles (`None`; also for the next videos).
+    pub fn select_subtitle(&mut self, id: Option<u32>) {
+        self.subtitles_on = id.is_some();
+        self.send(Cmd::SelectSubtitle(id));
+    }
+
+    /// Subtitle text on screen now ("" when none).
+    pub fn subtitle_text(&self) -> String {
+        self.engine.as_ref().map_or_else(String::new, |e| {
+            let s = e.status();
+            let Some(track) = s.sub_selected else {
+                return String::new();
+            };
+            s.cues
+                .iter()
+                .filter(|(_, t, _)| *t == track)
+                .map(|(_, _, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    }
+
     /// Set the audio volume (0 to 1); raising it above 0 also unmutes.
     pub fn set_volume(&mut self, volume: f32) {
         self.volume = volume.clamp(0.0, 1.0);
@@ -355,8 +434,8 @@ impl VideoPlayer {
         let painter = ui.painter_at(rect);
         painter.rect_filled(video_rect, 0.0, Color32::BLACK);
         if let Some([vw, vh]) = video_size {
-            let fit = aspect_fit(video_rect, vw as f32 / vh as f32);
             let ppp = ctx.pixels_per_point();
+            let fit = video_area(video_rect, [vw, vh], ppp, self.original_size);
             let side = |v: f32| ((v * ppp).round().max(1.0) as usize).min(limit) as u32;
             let out = [side(fit.width()), side(fit.height())];
             if self.last_output != Some(out) {
@@ -367,6 +446,7 @@ impl VideoPlayer {
                 let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                 painter.image(t.id(), fit, uv, Color32::WHITE);
             }
+            paint_subtitles(&painter, fit, video_rect, &self.subtitle_text());
         }
         if let Some(err) = &error {
             painter.text(
@@ -381,10 +461,13 @@ impl VideoPlayer {
         if let Some(strip) = &mut self.strip {
             strip.pump(&ctx);
         }
+        self.surface_input(ui, video_rect, snap);
+        self.paint_flash(ui, video_rect);
         self.control_bar(ui, bar_rect, snap, video_rect);
     }
 
     fn control_bar(&mut self, ui: &mut egui::Ui, bar: Rect, snap: Snapshot, video: Rect) {
+        let snap_video_size = self.video_size();
         let painter = ui.painter_at(bar);
         painter.rect_filled(bar, 0.0, color(SIDEBAR_BG));
         painter.hline(
@@ -421,6 +504,34 @@ impl VideoPlayer {
         let dur_ms = snap.duration.map_or(0.0, |d| (d * 1000.0).floor());
         let pos_ms = (snap.position * 1000.0).clamp(0.0, dur_ms);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // Fit / original size, at the far right. Only matters when the video is smaller
+            // than the area: larger videos are always fitted.
+            let smaller = snap_video_size.is_some_and(|[w, h]| {
+                let ppp = ui.ctx().pixels_per_point();
+                (w as f32 / ppp) < video.width() && (h as f32 / ppp) < video.height()
+            });
+            let size_btn = ui
+                .add_enabled(
+                    enabled && smaller,
+                    Button::new("").frame(false).min_size(vec2(26.0, button_h)),
+                )
+                .on_hover_text(if !smaller {
+                    "The video already fills the window"
+                } else if self.original_size {
+                    "Fit the video to the window"
+                } else {
+                    "Show the video at its original size"
+                });
+            paint_size_icon(
+                ui,
+                size_btn.rect,
+                self.original_size,
+                icon_color(&size_btn, enabled && smaller),
+            );
+            if size_btn.clicked() {
+                self.original_size = !self.original_size;
+            }
+            ui.add_space(-6.0);
             // Volume: a small slider, then (to its left) the speaker icon that mutes.
             let silent = self.muted || self.volume <= 0.0;
             let mut vol = if self.muted { 0.0 } else { self.volume };
@@ -506,6 +617,209 @@ impl VideoPlayer {
 }
 
 impl VideoPlayer {
+    /// Clicks on the video: left third back [`SKIP_SECS`], right third forward, middle
+    /// play / pause. The mouse wheel over the video changes the volume.
+    fn surface_input(&mut self, ui: &egui::Ui, video: Rect, snap: Snapshot) {
+        if self.engine.is_none() || !video.is_positive() {
+            return;
+        }
+        let resp = ui.interact(video, ui.id().with("stlv-video-surface"), Sense::click());
+        resp.context_menu(|ui| self.video_menu(ui));
+        let now = ui.input(|i| i.time);
+        if resp.clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            let pos = self.drag_ms.unwrap_or(snap.position * 1000.0);
+            let dur = snap.duration.map(|d| d * 1000.0);
+            let back = |secs: f64| (pos - secs * 1000.0).max(0.0) as u64;
+            // Stop just short of the end rather than seeking past it.
+            let forward = |secs: f64| {
+                let t = pos + secs * 1000.0;
+                dur.map_or(t, |d| t.min((d - 250.0).max(0.0))) as u64
+            };
+            match click_zone(video, p.x) {
+                Zone::LeftEdge => {
+                    self.seek_ms(back(EDGE_SKIP_SECS));
+                    self.flash = Some((Flash::Back(EDGE_SKIP_SECS), now));
+                }
+                Zone::Left => {
+                    self.seek_ms(back(SKIP_SECS));
+                    self.flash = Some((Flash::Back(SKIP_SECS), now));
+                }
+                Zone::Right => {
+                    self.seek_ms(forward(SKIP_SECS));
+                    self.flash = Some((Flash::Forward(SKIP_SECS), now));
+                }
+                Zone::RightEdge => {
+                    self.seek_ms(forward(EDGE_SKIP_SECS));
+                    self.flash = Some((Flash::Forward(EDGE_SKIP_SECS), now));
+                }
+                Zone::Middle => {
+                    let to = if snap.playing() {
+                        Flash::Pause
+                    } else {
+                        Flash::Play
+                    };
+                    self.toggle_playback();
+                    self.flash = Some((to, now));
+                }
+            }
+        }
+        // Highlight the 30-second edge strip under the pointer.
+        if let Some(p) = resp.hover_pos() {
+            let strip = match click_zone(video, p.x) {
+                Zone::LeftEdge => {
+                    Some(Rect::from_min_size(video.min, vec2(EDGE_W, video.height())))
+                }
+                Zone::RightEdge => Some(Rect::from_min_max(
+                    pos2(video.right() - EDGE_W, video.top()),
+                    video.max,
+                )),
+                _ => None,
+            };
+            if let Some(strip) = strip {
+                ui.painter_at(video)
+                    .rect_filled(strip, 0.0, Color32::from_white_alpha(40));
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                egui::Tooltip::always_open(
+                    ui.ctx().clone(),
+                    ui.layer_id(),
+                    ui.id().with("stlv-video-edge-tip"),
+                    egui::PopupAnchor::Pointer,
+                )
+                .show(|ui| {
+                    ui.label(if strip.left() <= video.left() {
+                        "Back 30 s"
+                    } else {
+                        "Forward 30 s"
+                    })
+                });
+            }
+        }
+        if resp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                let from = if self.muted { 0.0 } else { self.volume };
+                self.set_volume(from + scroll / 500.0);
+                let shown = if self.muted { 0.0 } else { self.volume };
+                self.flash = Some((Flash::Volume(shown), now));
+            }
+        }
+    }
+
+    /// Right-click menu over the video: audio channels and subtitles.
+    fn video_menu(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(190.0);
+        ui.menu_button("Audio", |ui| {
+            ui.set_min_width(170.0);
+            let current = self.channels();
+            for (mode, label) in [
+                (Channels::Both, "Stereo (both channels)"),
+                (Channels::Left, "Left channel only"),
+                (Channels::Right, "Right channel only"),
+            ] {
+                if ui.radio(current == mode, label).clicked() {
+                    self.set_channels(mode);
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button("Subtitles", |ui| {
+            ui.set_min_width(170.0);
+            let tracks = self.subtitle_tracks();
+            let selected = self.selected_subtitle();
+            if ui.radio(selected.is_none(), "Off").clicked() {
+                self.select_subtitle(None);
+                ui.close();
+            }
+            if tracks.is_empty() {
+                ui.separator();
+                ui.label(
+                    RichText::new("No subtitles found.\nPut a .srt or .vtt file with the\nsame name beside the video.")
+                        .size(11.0)
+                        .color(color(TEXT_MUTED)),
+                );
+            }
+            for t in tracks {
+                if ui.radio(selected == Some(t.id), &t.label).clicked() {
+                    self.select_subtitle(Some(t.id));
+                    ui.close();
+                }
+            }
+        });
+    }
+
+    /// The indicator from the last click or wheel step, fading out over [`FLASH_SECS`].
+    fn paint_flash(&mut self, ui: &egui::Ui, video: Rect) {
+        let Some((what, at)) = self.flash else {
+            return;
+        };
+        let age = ui.input(|i| i.time) - at;
+        if age >= FLASH_SECS {
+            self.flash = None;
+            return;
+        }
+        ui.ctx().request_repaint();
+        let alpha = (1.0 - (age / FLASH_SECS).powi(3)) as f32;
+        let fade = |c: Color32| c.gamma_multiply(alpha);
+        let center = match what {
+            Flash::Back(_) => pos2(video.left() + video.width() / 6.0, video.center().y),
+            Flash::Forward(_) => pos2(video.right() - video.width() / 6.0, video.center().y),
+            _ => video.center(),
+        };
+        let r = (video.height().min(video.width()) * 0.11).clamp(22.0, 44.0);
+        let painter = ui.painter_at(video);
+        painter.circle_filled(center, r, fade(Color32::from_black_alpha(150)));
+        let white = fade(Color32::WHITE);
+        let icon = Rect::from_center_size(center - vec2(0.0, r * 0.18), Vec2::splat(r * 1.1));
+        let label_pos = center + vec2(0.0, r * 0.5);
+        let label = |text: String| {
+            painter.text(
+                label_pos,
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional((r * 0.36).max(10.0)),
+                white,
+            );
+        };
+        match what {
+            Flash::Back(secs) | Flash::Forward(secs) => {
+                let dir = if matches!(what, Flash::Back(_)) {
+                    -1.0
+                } else {
+                    1.0
+                };
+                // Two arrowheads pointing the way of the jump.
+                let s = r * 0.32;
+                for k in [-0.5f32, 0.5] {
+                    let tip_x = icon.center().x + dir * (k + 0.5) * s * 0.95;
+                    let base_x = tip_x - dir * s * 0.9;
+                    painter.add(Shape::convex_polygon(
+                        vec![
+                            pos2(tip_x, icon.center().y),
+                            pos2(base_x, icon.center().y - s * 0.6),
+                            pos2(base_x, icon.center().y + s * 0.6),
+                        ],
+                        white,
+                        Stroke::NONE,
+                    ));
+                }
+                label(format!(
+                    "{} {secs:.0} s",
+                    if dir < 0.0 { "\u{2212}" } else { "+" }
+                ));
+            }
+            Flash::Play | Flash::Pause => {
+                let big = Rect::from_center_size(center, Vec2::splat(r * 1.6));
+                paint_play_icon(ui, big, what == Flash::Pause, white);
+            }
+            Flash::Volume(v) => {
+                paint_speaker_icon(ui, icon, v, white);
+                label(format!("{:.0}%", v * 100.0));
+            }
+        }
+    }
+
     /// The frame near `t` seconds and the time, in a box above the seek bar at `x`.
     fn paint_seek_preview(&self, ui: &egui::Ui, t: f64, x: f32, bar: Rect, video: Rect) {
         let tex = self.strip.as_ref().and_then(|s| s.at(t));
@@ -579,6 +893,117 @@ fn aspect_fit(area: Rect, aspect: f32) -> Rect {
         (area.width(), area.width() / aspect)
     };
     Rect::from_center_size(area.center(), vec2(w, h))
+}
+
+/// Seconds a click on the left or right of the video jumps.
+const SKIP_SECS: f64 = 5.0;
+/// How long the on-video indicator stays (seconds).
+const FLASH_SECS: f64 = 0.7;
+
+/// Seconds a click on the far left or right edge strip jumps.
+const EDGE_SKIP_SECS: f64 = 30.0;
+/// Width of those edge strips (points).
+const EDGE_W: f32 = 10.0;
+
+#[derive(Debug, PartialEq)]
+enum Zone {
+    LeftEdge,
+    Left,
+    Middle,
+    Right,
+    RightEdge,
+}
+
+/// Where a click at `x` falls: the thin edge strips, else a third of the video.
+fn click_zone(video: Rect, x: f32) -> Zone {
+    if x < video.left() + EDGE_W {
+        return Zone::LeftEdge;
+    }
+    if x >= video.right() - EDGE_W {
+        return Zone::RightEdge;
+    }
+    let f = (x - video.left()) / video.width().max(1.0);
+    if f < 1.0 / 3.0 {
+        Zone::Left
+    } else if f > 2.0 / 3.0 {
+        Zone::Right
+    } else {
+        Zone::Middle
+    }
+}
+
+/// Subtitle lines centered near the bottom of the picture, white on a dark box.
+fn paint_subtitles(painter: &egui::Painter, picture: Rect, area: Rect, text: &str) {
+    if text.trim().is_empty() || !picture.is_positive() {
+        return;
+    }
+    let size = (picture.height() * 0.055).clamp(13.0, 34.0);
+    let mut job = egui::text::LayoutJob::simple(
+        text.trim().to_string(),
+        FontId::proportional(size),
+        Color32::WHITE,
+        (picture.width() * 0.9).max(60.0),
+    );
+    job.halign = Align::Center;
+    let galley = painter.layout_job(job);
+    let pad = vec2(size * 0.4, size * 0.15);
+    // Bottom of the picture, but kept inside the visible area.
+    let bottom = picture.bottom().min(area.bottom()) - picture.height() * 0.05;
+    let top_left = pos2(picture.center().x, bottom - galley.size().y);
+    let box_rect = Rect::from_min_size(
+        pos2(top_left.x - galley.size().x / 2.0, top_left.y),
+        galley.size(),
+    )
+    .expand2(pad);
+    painter.rect_filled(
+        box_rect,
+        CornerRadius::same(4),
+        Color32::from_black_alpha(170),
+    );
+    painter.galley(top_left, galley, Color32::WHITE);
+}
+
+/// Where the picture goes in `area`: fitted (keeping its shape), or at its own pixel size
+/// when `original` and it is smaller than the area. Larger videos are always fitted.
+fn video_area(area: Rect, [w, h]: [u32; 2], ppp: f32, original: bool) -> Rect {
+    let own = vec2(w as f32, h as f32) / ppp.max(0.01);
+    if original && own.x <= area.width() && own.y <= area.height() {
+        // Whole device pixels, so the frame is not resampled.
+        let min = (area.center() - own / 2.0) * ppp;
+        let min = pos2(min.x.round(), min.y.round()) / ppp;
+        Rect::from_min_size(min, own)
+    } else {
+        aspect_fit(area, w as f32 / h.max(1) as f32)
+    }
+}
+
+/// The size toggle: four corners pointing out (fit to the window) when the video shows at
+/// its own size, or "1:1" when it is fitted.
+fn paint_size_icon(ui: &egui::Ui, rect: Rect, original: bool, c: Color32) {
+    let p = ui.painter();
+    if !original {
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "1:1",
+            FontId::proportional(11.5),
+            c,
+        );
+        return;
+    }
+    let s = (rect.height() * 0.5).min(13.0);
+    let r = Rect::from_center_size(rect.center(), Vec2::splat(s));
+    let k = s * 0.38;
+    let stroke = Stroke::new(1.6, c);
+    for (corner, dx, dy) in [
+        (r.left_top(), 1.0, 1.0),
+        (r.right_top(), -1.0, 1.0),
+        (r.left_bottom(), 1.0, -1.0),
+        (r.right_bottom(), -1.0, -1.0),
+    ] {
+        p.line_segment([corner, corner + vec2(dx * k, 0.0)], stroke);
+        p.line_segment([corner, corner + vec2(0.0, dy * k)], stroke);
+    }
 }
 
 /// Width of the volume slider next to the speaker icon.
@@ -690,6 +1115,39 @@ fn style_controls(style: &mut egui::Style) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn click_zones_are_thirds() {
+        let r = Rect::from_min_size(pos2(100.0, 0.0), vec2(300.0, 200.0));
+        assert_eq!(click_zone(r, 100.0), Zone::LeftEdge);
+        assert_eq!(click_zone(r, 109.0), Zone::LeftEdge);
+        assert_eq!(click_zone(r, 110.0), Zone::Left);
+        assert_eq!(click_zone(r, 199.0), Zone::Left);
+        assert_eq!(click_zone(r, 250.0), Zone::Middle);
+        assert_eq!(click_zone(r, 301.0), Zone::Right);
+        assert_eq!(click_zone(r, 389.0), Zone::Right);
+        assert_eq!(click_zone(r, 391.0), Zone::RightEdge);
+    }
+
+    #[test]
+    fn original_size_only_when_smaller() {
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 500.0));
+        // Small video: own size, centered, or fitted.
+        let own = video_area(area, [320, 240], 1.0, true);
+        assert_eq!(own.size(), vec2(320.0, 240.0));
+        assert_eq!(own.center(), area.center());
+        assert_eq!(video_area(area, [320, 240], 1.0, false).height(), 500.0);
+        // At 200% scaling a 320-pixel video is 160 points wide.
+        assert_eq!(
+            video_area(area, [320, 240], 2.0, true).size(),
+            vec2(160.0, 120.0)
+        );
+        // Too big for the area: always fitted.
+        let big = video_area(area, [3840, 2160], 1.0, true);
+        // 16:9 in a 2:1 area: as tall as the area, narrower than it.
+        assert_eq!(big.height(), 500.0);
+        assert!((big.width() - 888.89).abs() < 0.01);
+    }
 
     #[test]
     fn aspect_fit_letterboxes() {

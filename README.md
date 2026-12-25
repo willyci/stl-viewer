@@ -4,7 +4,7 @@
 image in it as a thumbnail, open a model to spin it around, check its size, triangle count and
 volume, and slice through it before you send it to the slicer.
 
-**[⬇ Download STLViewer.exe](https://github.com/willyci/stl-viewer/releases/latest/download/STLViewer.exe)** (Windows 10/11, 64-bit; no install needed), or see
+**[⬇ Download STLViewer.zip](https://github.com/willyci/stl-viewer/releases/latest/download/STLViewer.zip)** (Windows 10/11, 64-bit; about 13 MB; no install needed), or see
 [all releases](https://github.com/willyci/stl-viewer/releases).
 
 - **3D models**: STL (ASCII and binary), 3MF (multi-part and multi-color), OBJ, G-code, PLY,
@@ -65,7 +65,8 @@ The slider on the right cuts the model from the top or the bottom to look inside
 
 ## Quick start
 
-1. [Download `STLViewer.exe`](https://github.com/willyci/stl-viewer/releases/latest/download/STLViewer.exe) and copy it to any folder.
+1. [Download `STLViewer.zip`](https://github.com/willyci/stl-viewer/releases/latest/download/STLViewer.zip) and unzip
+   `STLViewer.exe` to any folder.
 2. Optional: put an empty file named `portable.txt` next to it to keep the cache and settings
    in a `cache` folder beside the exe (see [Settings and portable mode](#settings-and-portable-mode)).
 3. Run it, or drag a folder or file onto it, or from a terminal: `STLViewer C:\path\to\models`.
@@ -148,7 +149,9 @@ The GPU defaults to the power-saving adapter, as Windows does for the original a
 | Medical scan (DICOM / NIfTI / VTI) | "2D | 3D" toggle at the top right; in 2D drag the slice slider or scroll the wheel over the image; the full view adds the window (2D) or Render / Preset / window / opacity (3D) panel at the top left |
 | Select several files | Ctrl+click adds or removes one, Shift+click (or Shift+arrows) selects a range, Ctrl+A selects all |
 | File operations | right-click a file (or the selection) for Duplicate, Copy, Paste and Delete; Ctrl+C / Ctrl+V / Delete work too. Copy and Paste use the Windows clipboard, so files go to and from Explorer; Delete asks first and moves to the Recycle Bin |
-| Video seek preview | hover the video progress bar: a frame preview and its time (one frame every 30 s; a tenth of the length for videos under 5 minutes) |
+| Video playback | click the left third of the video to jump back 5 s, the right third to jump forward 5 s, the middle to play / pause; click the thin strip at the far left or right edge to jump 30 s; scroll over the video (or the small volume slider) to change the volume; the speaker icon mutes; the **1:1** button at the far right shows a small video at its original size (click again to fit the window); videos larger than the window are always fitted |
+| Video right-click menu | **Audio**: stereo, left channel only or right channel only (the chosen channel plays on both speakers, e.g. for karaoke or dual-language videos); **Subtitles**: off, or a subtitle track from inside the video or from a `.srt` / `.vtt` file with the same name beside it (`movie.srt`, `movie.en.srt`, `movie.zh.vtt`); English tracks are listed first and shown by default, then Chinese, then the rest; both choices carry over to the next video |
+| Video seek preview | hover the video progress bar: a frame preview and its time (one frame every 30 s, at most 200 per video; a tenth of the length for videos under 5 minutes) |
 | Image zoom / pan | wheel (anchored at the cursor) / left drag |
 | Copy a file's path | click the Path value in the details pane (shown under the tree in the full view) |
 
